@@ -131,9 +131,18 @@ def run_feature(task):
     if ok.sum() < len(C):
         msgs.append(f"{feat}: {int((~ok).sum())} coding bins with NA dropped")
     z = np.full(len(C), np.nan); z[ok] = rank_normal(v[ok])
+    # NOTE (29/11/2026): deciles on ranks with RANDOM tie-breaking (fixed per-feature stream). With average ranks,
+    # zero-inflated features (weighted ess_score: ~90% of coding bins at 0) collapsed to < 2 groups and qcut produced
+    # invalid labels (first BRCA run crashed). Tied bins share the same z, so the cell means zbar stay exact; only which
+    # tied bins share a cell is random.
     dec = np.full(len(C), -1)
-    dec[ok] = pd.qcut(pd.Series(z[ok]).rank(method="average"), N_DEC, labels=False, duplicates="drop")
-    n_groups = len(np.unique(dec[ok]))
+    tie_break = rng.permutation(int(ok.sum()))
+    order = np.lexsort((tie_break, z[ok]))                               # sort by z, ties in random order
+    rank_first = np.empty(int(ok.sum()), dtype=np.int64); rank_first[order] = np.arange(int(ok.sum()))
+    dec[ok] = (rank_first * N_DEC) // int(ok.sum())                     # 0 .. N_DEC-1, equal-size groups
+    if (dec[ok] < 0).any() or (dec[ok] >= N_DEC).any():
+        raise SystemExit(f"ERROR: {feat}: invalid decile labels (bug in the grouping)")
+    n_groups = len(np.unique(z[ok]))                                     # distinct feature values (for the log)
     if n_groups < 2:
         msgs.append(f"WARNING: {feat} has < 2 distinct groups on coding bins: not testable"); return rows, msgs
     cell = np.where(ok, CHR_CODE * N_DEC + dec, -1)                       # chromosome x decile
