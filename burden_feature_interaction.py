@@ -23,15 +23,21 @@ beta has NO p-value here (genomic dependence would need a block bootstrap): it i
 Features: same preprocessing as pilot_class_interaction_test.py (gene-level NA -> 0, distance NA -> 2 Mb, drop >= 50% NA
 and constant features, Hi-C eigenvectors oriented by GC per chromosome); no AOE masking. Positive controls:
 dist.to.closest.OG / TSG (expected selection-like: beta < 0, delta > 0).
-Usage (cluster, pilot env): python burden_feature_interaction.py BRCA
+Usage (cluster, pilot env): python burden_feature_interaction.py BRCA [n_workers]   (default: $SLURM_CPUS_PER_TASK or 1)
 Outputs: analyses/v4/<C>/20000bp/burden_feature_interaction/{effects.tsv, beta_vs_delta.png, log.txt}
 """
 import sys, os, time
+# features run in parallel worker processes (N_WORKERS); one BLAS thread each to avoid oversubscribing the cores
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+import multiprocessing as mp
 import numpy as np, pandas as pd
 from scipy.stats import norm
 
 COHORT = sys.argv[1]
 N_PERM, N_DEC, SEED, BIN = 200, 10, 1, 20000
+# workers: optional 2nd argument, else the SLURM allocation, else 1
+N_WORKERS = int(sys.argv[2]) if len(sys.argv) > 2 else int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))
 DATASET = f"analyses/v4/{COHORT}/20000bp/weighted_gene_features/dataset_weighted.tsv"
 LABELS = "config/predictor_identity_labels.tsv"
 EVENTS = f"analyses/v4/{COHORT}/20000bp/pilot_classes/drivers_gene_level/events_classified.tsv"
@@ -40,7 +46,6 @@ os.makedirs(OUT, exist_ok=True)
 t0 = time.time(); LOG = []
 def log(m):
     m = f"[{time.time() - t0:.0f}s] {m}"; print(m, flush=True); LOG.append(m)
-rng = np.random.default_rng(SEED)
 
 # ============================ dataset and features (as pilot_class_interaction_test.py) ============================
 D = pd.read_csv(DATASET, sep="\t")
@@ -115,18 +120,22 @@ def rank_normal(x):
     return norm.ppf((r - 0.5) / len(r))
 
 # ============================ per feature x class ============================
-rows = []
-for feat in FEATS + CONTROLS:
+def run_feature(task):
+    """All classes of one feature. Own random stream per feature (SEED, feature index): results do not depend on the
+    number of workers or on the order in which features finish. Returns (rows, log messages)."""
+    i_feat, feat = task
+    rng = np.random.default_rng([SEED, i_feat])
+    rows, msgs = [], []
     role = "positive_control" if feat in CONTROLS else "feature"
     v = C[feat].to_numpy(float); ok = np.isfinite(v)
     if ok.sum() < len(C):
-        log(f"{feat}: {int((~ok).sum())} coding bins with NA dropped")
+        msgs.append(f"{feat}: {int((~ok).sum())} coding bins with NA dropped")
     z = np.full(len(C), np.nan); z[ok] = rank_normal(v[ok])
     dec = np.full(len(C), -1)
     dec[ok] = pd.qcut(pd.Series(z[ok]).rank(method="average"), N_DEC, labels=False, duplicates="drop")
     n_groups = len(np.unique(dec[ok]))
     if n_groups < 2:
-        log(f"WARNING: {feat} has < 2 distinct groups on coding bins: not testable"); continue
+        msgs.append(f"WARNING: {feat} has < 2 distinct groups on coding bins: not testable"); return rows, msgs
     cell = np.where(ok, CHR_CODE * N_DEC + dec, -1)                       # chromosome x decile
     n_cell = N_CHR * N_DEC
     cell_chr = np.arange(n_cell) // N_DEC
@@ -146,7 +155,7 @@ for feat in FEATS + CONTROLS:
             return np.column_stack([np.ones_like(zz), zz, lbc, zz * lbc])
         b = fit_poisson(design(lbm[pi, ci]), y, off)
         if b is None:
-            log(f"WARNING: {feat} {cls}: fit did not converge"); continue
+            msgs.append(f"WARNING: {feat} {cls}: fit did not converge"); continue
         perm = np.empty(N_PERM)
         for k in range(N_PERM):
             sh = rng.permutation(len(PATIENTS))                           # shuffle whole burden profiles of patients
@@ -160,8 +169,26 @@ for feat in FEATS + CONTROLS:
                          beta=b[1], gamma=b[2], delta=b[3], delta_perm_mean=perm.mean(), delta_perm_sd=perm.std(ddof=1),
                          z_delta=(b[3] - perm.mean()) / perm.std(ddof=1), p_delta=p, n_perm=len(perm),
                          n_groups=n_groups, n_cells=len(y), events=int(y.sum())))
-    log(f"done {feat}: " + ", ".join(f"{r['cls']} beta {r['beta']:+.3f} delta {r['delta']:+.3f} (p {r['p_delta']:.3f})"
-                                     for r in rows if r["feature"] == feat))
+    msgs.append(f"done {feat}: " + ", ".join(f"{r['cls']} beta {r['beta']:+.3f} delta {r['delta']:+.3f} (p {r['p_delta']:.3f})"
+                                         for r in rows))
+    return rows, msgs
+
+# NOTE: workers are forked (Linux): they inherit C, LB, EV, ... without copying them through pickling.
+TASKS = list(enumerate(FEATS + CONTROLS))
+log(f"running {len(TASKS)} features x 3 classes x (1 + {N_PERM}) fits on {N_WORKERS} worker(s)")
+rows = []
+if N_WORKERS > 1:
+    with mp.get_context("fork").Pool(N_WORKERS) as pool:
+        results = pool.imap(run_feature, TASKS)                          # imap keeps the feature order
+        for feat_rows, msgs in results:
+            rows.extend(feat_rows)
+            for m in msgs: log(m)
+else:
+    for task in TASKS:
+        feat_rows, msgs = run_feature(task)
+        rows.extend(feat_rows)
+        for m in msgs: log(m)
+
 
 R = pd.DataFrame(rows)
 R["q_delta"] = np.nan
