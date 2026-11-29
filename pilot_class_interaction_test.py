@@ -30,6 +30,16 @@ NA and constant features, Hi-C eigenvectors oriented by GC per chromosome). Bins
 feature only (logged); bins with 0 sites of a class, or with C + syn = 0 (no information in the binomial), are dropped
 per contrast (logged).
 
+Area of effect (AOE), NOTE 29/11/2026 (option --aoe_dist_bp, Gab): a distance feature is used only where it has meaningful
+values, i.e. in bins within --aoe_dist_bp (e.g. 1 Mb) of the closest locus. Outside the AOE the feature is MASKED: its
+covariate is 0 and an indicator column (1 = inside the AOE) enters every GLM (supply, selection, placebo):
+    ... + a + gamma * z_in + delta * inside_AOE,   z_in = rank-normal score computed on the AOE bins only, 0 outside
+The indicator absorbs the in/out difference (which looks like gene density), so gamma is the effect of the feature WITHIN
+the AOE only (missing-indicator method: valid here because the values outside are structurally not applicable, not
+missing at random). Only gamma is reported (delta is a nuisance term). Applied to the dist.to.closest.* columns (features
+and positive controls); dist_to_centromere / dist_to_telomere encode large-scale position and are NOT masked. Without the
+option nothing changes.
+
 Inputs : --dataset  feature matrix (TSV, binID + features + mut_n_* + sites_*)
          --labels   config/predictor_identity_labels.tsv (columns feature, group, mut_syn, mut_mis, mut_trunc), for annotation
          --exposure_file (optional, NOTE 24/11/2026) bin_weighted_sites.tsv of context_weighted_sites.py: wsites_* replace
@@ -37,6 +47,7 @@ Inputs : --dataset  feature matrix (TSV, binID + features + mut_n_* + sites_*)
 Outputs (--out_dir):
   effects.tsv          feature, role (feature / positive_control), prior labels, effect (supply / selection_mis /
                        selection_trunc), estimate, se_boot, ci_low, ci_high, p, q, n_bins, n_dropped_na
+                       (+ aoe, n_in_aoe with --aoe_dist_bp: masked feature yes/no, bins of the test inside the AOE)
   placebo.tsv          feature, split, estimate, se_boot, p   (one row per placebo split)
   placebo_summary.tsv  feature, n_placebo, fpr_05 (fraction of splits with p < 0.05), mean and SD of the placebo gamma
 Usage:
@@ -61,7 +72,12 @@ p.add_argument("--seed", type=int, default=1)
 # wsites_* instead of sites_* (diagnostic of the sequence-context confound, mutations only). Without it nothing changes.
 p.add_argument("--exposure_file", default=None,
                help="optional bin_weighted_sites.tsv (wsites_*): context-weighted exposure in every offset")
+# NOTE (29/11/2026): area of effect of the distance features (see header). Default None = no masking (unchanged behaviour).
+p.add_argument("--aoe_dist_bp", type=float, default=None,
+               help="optional: mask dist.to.closest.* features outside this distance (bp) and add an inside-AOE indicator")
 a = p.parse_args()
+if a.aoe_dist_bp is not None and a.aoe_dist_bp <= 0:
+    raise SystemExit(f"ERROR: --aoe_dist_bp must be a positive distance in bp, got {a.aoe_dist_bp}")
 os.makedirs(a.out_dir, exist_ok=True)
 t0 = time.time()
 def log(msg): print(f"[{time.time() - t0:.0f}s] {msg}", flush=True)
@@ -134,17 +150,36 @@ not_labelled = [f for f in FEATS if f not in L.index]
 if not_labelled:
     raise SystemExit(f"ERROR: {a.labels} has no row for {len(not_labelled)} features: {not_labelled}")
 
+# NOTE (29/11/2026): features masked outside their area of effect (--aoe_dist_bp). The distance NA -> 2 Mb fill above
+# puts chromosomes without a locus outside any AOE smaller than 2 Mb.
+AOE_FEATS = []
+if a.aoe_dist_bp is not None:
+    AOE_FEATS = [c for c in FEATS + CONTROLS if c.startswith("dist.to.closest.")]
+    if not AOE_FEATS:
+        raise SystemExit(f"ERROR: --aoe_dist_bp given but {a.dataset} has no dist.to.closest.* column to mask")
+    for c in AOE_FEATS:
+        inside = D[c].notna() & (D[c] <= a.aoe_dist_bp)
+        inside_coding = inside & (D["sites_syn"] > 0)
+        log(f"AOE {c}: {int(inside.sum())} of {len(D)} bins within {a.aoe_dist_bp:.0f} bp "
+            f"({int(inside_coding.sum())} of {int((D['sites_syn'] > 0).sum())} bins with coding sites)")
+
 # ============================ GLM with one covariate (intercept + slope, offset), Newton-Raphson ============================
-def fit_glm_slope(z, offset, family, y, n=None, max_iter=50, tol=1e-10):
+def fit_glm_slope(z, offset, family, y, n=None, ind=None, max_iter=50, tol=1e-10):
     """Slope of a GLM with intercept, one covariate z and an offset. family 'poisson' (y counts) or 'binomial'
-    (y successes out of n trials, logit link). Returns the slope (np.nan if Newton does not converge)."""
-    X = np.column_stack([np.ones_like(z), z])
-    # start from the intercept-only solution (z slope 0)
+    (y successes out of n trials, logit link). Returns the slope (np.nan if Newton does not converge).
+    NOTE (29/11/2026): ind = optional inside-AOE indicator (0/1), added as a third column (nuisance term, not returned).
+    If ind is constant on these rows (e.g. a bootstrap resample with no bin outside the AOE) it is collinear with the
+    intercept and left out, so the fit is the plain one."""
+    if ind is not None and np.ptp(ind) > 0:
+        X = np.column_stack([np.ones_like(z), z, ind])
+    else:
+        X = np.column_stack([np.ones_like(z), z])
+    # start from the intercept-only solution (z slope 0, indicator 0)
     if family == "poisson":
-        b = np.array([np.log(y.sum() / np.exp(offset).sum()), 0.0])
+        b = np.array([np.log(y.sum() / np.exp(offset).sum())] + [0.0] * (X.shape[1] - 1))
     else:
         frac = y.sum() / n.sum()
-        b = np.array([np.log(frac / (1 - frac)) - np.mean(offset), 0.0])
+        b = np.array([np.log(frac / (1 - frac)) - np.mean(offset)] + [0.0] * (X.shape[1] - 1))
     for _ in range(max_iter):
         eta = offset + X @ b
         if family == "poisson":
@@ -203,6 +238,18 @@ def rank_normal(x):
     r = pd.Series(x).rank(method="average").to_numpy()
     return norm.ppf((r - 0.5) / len(r))
 
+def make_covariates(values, feat):
+    """NOTE (29/11/2026): covariate(s) of one test on its bins. Not masked: (rank-normal score, None). Masked (AOE feature):
+    (score ranked on the AOE bins only and 0 outside, 0/1 inside indicator). The rank-normal score is centred on 0
+    inside the AOE, so masked bins sit at the AOE mean and the indicator carries the in/out difference."""
+    if feat not in AOE_FEATS:
+        return rank_normal(values), None
+    inside = values <= a.aoe_dist_bp
+    z = np.zeros(len(values))
+    if inside.any():
+        z[inside] = rank_normal(values[inside])
+    return z, inside.astype(float)
+
 def bh(pvals):
     p_arr = np.asarray(pvals, float); m = len(p_arr)
     order = np.argsort(p_arr)
@@ -210,6 +257,17 @@ def bh(pvals):
     q = np.minimum.accumulate(q[::-1])[::-1]
     out = np.empty(m); out[order] = np.minimum(q, 1)
     return out
+
+def rows_of(ind, rows):
+    """NOTE (29/11/2026): indicator restricted to bootstrap rows (None stays None: feature not masked)."""
+    return None if ind is None else ind[rows]
+
+def aoe_columns(feat, ind):
+    """NOTE (29/11/2026): extra output columns, only with --aoe_dist_bp (without it effects.tsv keeps its old columns)."""
+    if a.aoe_dist_bp is None:
+        return {}
+    n_in = np.nan if ind is None else int(ind.sum())
+    return dict(aoe=feat in AOE_FEATS, n_in_aoe=n_in if feat in AOE_FEATS else np.nan)
 
 # ============================ tests ============================
 CONTRASTS = {"mis": ("mut_n_mis", "expo_mis"), "trunc": ("mut_n_trunc", "expo_trunc")}
@@ -223,51 +281,61 @@ for feat in FEATS + CONTROLS:
     # NOTE (24/11/2026): a feature constant on the bins that carry coding sites cannot be tested (first run crashed on
     # dist.to.closest.gene_protein_coding: at 1 Mb every bin with coding sites overlaps a protein-coding gene, distance 0).
     # It is logged and written with effect 'not_testable' instead of being fitted.
+    # NOTE (29/11/2026): for a masked (AOE) feature the slope is estimated inside the AOE only, so the check is done on the
+    # bins with coding sites INSIDE the AOE (constant there, or no such bin -> not testable).
     has_sites = ok_feat & (D["sites_syn"].to_numpy() > 0)
+    if feat in AOE_FEATS:
+        has_sites = has_sites & (D[feat].to_numpy() <= a.aoe_dist_bp)
     if D.loc[has_sites, feat].nunique() <= 1:
-        log(f"WARNING: {feat} is constant on the {int(has_sites.sum())} bins with coding sites "
-            f"(value {D.loc[has_sites, feat].iloc[0]}): not testable, skipped")
+        value = D.loc[has_sites, feat].iloc[0] if has_sites.any() else "no bin"
+        where = " inside the AOE" if feat in AOE_FEATS else ""
+        log(f"WARNING: {feat} is constant on the {int(has_sites.sum())} bins with coding sites{where} "
+            f"(value {value}): not testable, skipped")
         rows_out.append(dict(feature=feat, role=role, effect="not_testable", n_bins=int(has_sites.sum()),
-                             n_dropped_na=n_na))
+                             n_dropped_na=n_na, **aoe_columns(feat, None)))
         continue
 
     # ---- supply: Poisson on synonymous ----
     keep = ok_feat & (D["expo_syn"].to_numpy() > 0)
     sub = D.loc[keep]
-    z = rank_normal(sub[feat].to_numpy())
+    z, ind = make_covariates(sub[feat].to_numpy(), feat)
     y = sub["mut_n_syn"].to_numpy(float); off = np.log(sub["expo_syn"].to_numpy(float))
     blocks = make_blocks(sub["chr"].to_numpy(), a.block_bins)
-    est = fit_glm_slope(z, off, "poisson", y)
-    boot = bootstrap_slope(lambda r: fit_glm_slope(z[r], off[r], "poisson", y[r]), blocks, a.n_boot, rng)
+    est = fit_glm_slope(z, off, "poisson", y, ind=ind)
+    boot = bootstrap_slope(lambda r: fit_glm_slope(z[r], off[r], "poisson", y[r], ind=rows_of(ind, r)),
+                           blocks, a.n_boot, rng)
     rows_out.append(dict(feature=feat, role=role, effect="supply", n_bins=int(keep.sum()), n_dropped_na=n_na,
-                         **summarise(est, boot)))
+                         **summarise(est, boot), **aoe_columns(feat, ind)))
 
     # ---- selection: binomial of class C vs synonymous ----
     for cname, (ycol, scol) in CONTRASTS.items():
         keep = ok_feat & (D["expo_syn"].to_numpy() > 0) & (D[scol].to_numpy() > 0) \
                & ((D[ycol] + D["mut_n_syn"]).to_numpy() > 0)
         sub = D.loc[keep]
-        z = rank_normal(sub[feat].to_numpy())
+        z, ind = make_covariates(sub[feat].to_numpy(), feat)
         yc = sub[ycol].to_numpy(float); ntot = yc + sub["mut_n_syn"].to_numpy(float)
         off = np.log(sub[scol].to_numpy(float) / sub["expo_syn"].to_numpy(float))
         blocks = make_blocks(sub["chr"].to_numpy(), a.block_bins)
-        est = fit_glm_slope(z, off, "binomial", yc, ntot)
-        boot = bootstrap_slope(lambda r: fit_glm_slope(z[r], off[r], "binomial", yc[r], ntot[r]), blocks, a.n_boot, rng)
+        est = fit_glm_slope(z, off, "binomial", yc, ntot, ind=ind)
+        boot = bootstrap_slope(lambda r: fit_glm_slope(z[r], off[r], "binomial", yc[r], ntot[r], ind=rows_of(ind, r)),
+                               blocks, a.n_boot, rng)
         rows_out.append(dict(feature=feat, role=role, effect=f"selection_{cname}", n_bins=int(keep.sum()),
-                             n_dropped_na=n_na, **summarise(est, boot)))
+                             n_dropped_na=n_na, **summarise(est, boot), **aoe_columns(feat, ind)))
 
     # ---- placebo: random half of synonymous vs the other half (same sites -> offset 0) ----
+    # NOTE (29/11/2026): same covariates as the real tests (masked + indicator for AOE features), so the placebo FPR
+    # refers to the procedure actually used.
     keep = ok_feat & ((D["mut_n_syn"]).to_numpy() > 0)
     sub = D.loc[keep]
-    z = rank_normal(sub[feat].to_numpy())
+    z, ind = make_covariates(sub[feat].to_numpy(), feat)
     syn = sub["mut_n_syn"].to_numpy().astype(int)
     off = np.zeros(len(sub))
     blocks = make_blocks(sub["chr"].to_numpy(), a.block_bins)
     for split in range(a.n_placebo):
         half_a = rng.binomial(syn, 0.5).astype(float)
         ntot = syn.astype(float)
-        est = fit_glm_slope(z, off, "binomial", half_a, ntot)
-        boot = bootstrap_slope(lambda r: fit_glm_slope(z[r], off[r], "binomial", half_a[r], ntot[r]),
+        est = fit_glm_slope(z, off, "binomial", half_a, ntot, ind=ind)
+        boot = bootstrap_slope(lambda r: fit_glm_slope(z[r], off[r], "binomial", half_a[r], ntot[r], ind=rows_of(ind, r)),
                                blocks, a.n_boot_placebo, rng)
         s = summarise(est, boot)
         placebo_rows.append(dict(feature=feat, split=split, estimate=s["estimate"], se_boot=s["se_boot"], p=s["p"]))

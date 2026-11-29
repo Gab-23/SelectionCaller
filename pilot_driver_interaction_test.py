@@ -39,6 +39,27 @@ Inference:
 
 BH q-values per (effect, term) over the tested features, separately for p (bootstrap) and p_null.
 
+WITHIN-GENE DESIGN (--design within_gene, NOTE 27/11/2026):
+  Why: in the pooled model zD can come from WHICH driver genes are strongly selected (a feature that differs between
+  strong and weak drivers, e.g. replication timing), not from the feature itself. Here only variation between bins of
+  the same gene is used for the contrast of interest.
+  Gene unit of a bin: driver bins -> their driver cluster (above); other coding bins -> the gene with the most coding
+  sites in the bin (gene_bin_weighted_sites.tsv); coding bins without a gene in that table -> their own unit (logged).
+  Per fit: z_b = mean of z over the bins of the unit (in the rows of that fit), z_w = z - z_b. Model (Mundlak split):
+      ... + a + w z_w + b z_b + c D + wD D*z_w + bD D*z_b
+  Terms: zw (within-gene slope, non-driver genes), zb (between-gene slope, non-driver genes), D, zwD (within-gene slope
+  in drivers minus in non-drivers  <- the quantity of interest), zbD (between-gene difference, the part of the pooled zD
+  that comes from gene identity), zw_driver (within-gene slope in drivers = zw + zwD).
+  Testable only if >= --min_varying_genes driver genes take >= 2 distinct z values in their bins (gene-level features,
+  constant inside a gene, are never testable). Reported: n_varying_driver_genes, within_share_driver (share of the
+  variance of z in driver bins that is within genes).
+  Null of zwD: --n_perm permutations of z WITHIN each driver gene (gene means unchanged, so gene identity is fixed);
+  p_perm = (1 + #(|perm| >= |obs|)) / (1 + n_perm). The random gene-set null is not computed in this design.
+  Placebo: same synonymous split, term zwD.
+  Limits: a within-gene association can still reflect where functional domains sit inside the gene (association, not
+  mechanism); the non-driver gene assignment takes one gene per bin (bins shared by overlapping genes go to the gene with
+  most sites).
+
 Same preprocessing as pilot_class_interaction_test.py (gene-level NA -> 0, distance NA -> 2 Mb, drop >= 50% NA and
 constant features, Hi-C eigenvectors oriented by GC per chromosome). A feature with fewer than --min_driver_levels
 distinct values in the driver bins of a fit is 'not_testable' for that fit (zD not identifiable; logged).
@@ -92,6 +113,14 @@ p.add_argument("--n_placebo", type=int, default=20)
 p.add_argument("--n_boot_placebo", type=int, default=200)
 p.add_argument("--min_driver_levels", type=int, default=3)
 p.add_argument("--seed", type=int, default=1)
+# NOTE (27/11/2026): within-gene design (Gab, 27/11/2026). pooled = the model above (default, unchanged). within_gene = the
+# feature is split into its between-gene part z_b (mean over the bins of the gene) and its within-gene part z_w = z - z_b,
+# so the driver contrast of interest (zwD) uses only differences between bins of the SAME gene and cannot come from which
+# driver genes are strongly selected. See the WITHIN-GENE DESIGN section of the header.
+p.add_argument("--design", choices=["pooled", "within_gene"], default="pooled")
+p.add_argument("--min_varying_genes", type=int, default=10,
+               help="within_gene: minimum number of driver genes whose bins take >= 2 distinct feature values")
+p.add_argument("--n_perm", type=int, default=200, help="within_gene: within-gene permutations of the feature (null of zwD)")
 a = p.parse_args()
 os.makedirs(a.out_dir, exist_ok=True)
 t0 = time.time()
@@ -238,40 +267,61 @@ units = units.groupby("gene").agg(n_bins=("binID", "nunique"), cluster=("cluster
 units["total_sites"] = units["gene"].map(gene_sites)
 units.to_csv(f"{a.out_dir}/driver_units.tsv", sep="\t", index=False)
 
+# NOTE (27/11/2026): gene unit of every bin, used only by --design within_gene. Driver bins -> 'D<cluster>'; other bins ->
+# the gene with the most coding sites in the bin; bins without a gene -> their own bin ID.
+if a.design == "within_gene":
+    per_gene_bin = GB.groupby(["binID", "gene"], as_index=False)["sites"].sum()
+    per_gene_bin = per_gene_bin.sort_values(["binID", "sites", "gene"], ascending=[True, False, True])
+    top_gene = per_gene_bin.drop_duplicates("binID").set_index("binID")["gene"]
+    D["gene_unit"] = D["binID"].map(top_gene)
+    is_drv_bin = D["is_driver"] == 1
+    D.loc[is_drv_bin, "gene_unit"] = "D" + D.loc[is_drv_bin, "driver_cluster"].astype(str)
+    no_gene = coding & D["gene_unit"].isna()
+    if no_gene.any():
+        log(f"WARNING: {int(no_gene.sum())} coding bins have no gene in {a.gene_bin_sites}: each is its own gene unit "
+            f"(no within-gene variation)")
+    D["gene_unit"] = D["gene_unit"].fillna(D["binID"])
+    n_units = D.loc[coding, "gene_unit"].nunique()
+    n_multi = int((D.loc[coding].groupby("gene_unit").size() > 1).sum())
+    log(f"within_gene design: {int(coding.sum())} coding bins in {n_units} gene units, {n_multi} with >= 2 coding bins")
+
 # ============================ random gene-set null: genes matched on total coding sites ============================
-candidates = gene_sites[~gene_sites.index.isin(any_known_driver)]
-if a.exclude_genes:
-    candidates = candidates[~candidates.index.isin(a.exclude_genes)]
-# NOTE (27/11/2026): genes SORTED before drawing - iterating a Python set of strings changes order between processes
-# (hash randomisation), so the first version drew different null gene sets at every run with the same --seed.
-drivers_sorted = sorted(drivers)
-candidates = candidates.sort_index()
-log_all = np.log(pd.concat([candidates, gene_sites[drivers_sorted]]))
-edges = np.unique(np.quantile(log_all, np.linspace(0, 1, a.n_strata + 1)))
-stratum_of = lambda s: np.clip(np.searchsorted(edges, np.log(s), side="right") - 1, 0, len(edges) - 2)
-cand_stratum = pd.Series(stratum_of(candidates.to_numpy()), index=candidates.index)
-driver_strata = pd.Series(stratum_of(gene_sites[drivers_sorted].to_numpy())).value_counts().sort_index()
-for k, n_need in driver_strata.items():
-    n_have = int((cand_stratum == k).sum())
-    if n_have < n_need:
-        raise SystemExit(f"ERROR: stratum {k} of total coding sites has {n_need} driver genes but only {n_have} candidate "
-                         f"genes: lower --n_strata")
-cand_by_stratum = {k: cand_stratum.index[cand_stratum == k].to_numpy() for k in driver_strata.index}
-null_sets, null_rows = [], []
-for draw in range(a.n_null):
-    genes = np.concatenate([rng.choice(cand_by_stratum[k], n, replace=False) for k, n in driver_strata.items()])
-    null_sets.append(set(genes))
-    null_rows += [dict(draw=draw, gene=g) for g in genes]
-pd.DataFrame(null_rows).to_csv(f"{a.out_dir}/null_gene_sets.tsv", sep="\t", index=False)
-# null indicator per draw over the rows of D; real driver bins are removed from the null fits (NaN marks them)
-null_D = np.empty((a.n_null, len(D)))
-for draw, genes in enumerate(null_sets):
-    bins = set(gene_bins.loc[gene_bins.gene.isin(genes), "binID"])
-    null_D[draw] = D["binID"].isin(bins).to_numpy(float)
-null_D[:, D["is_driver"].to_numpy() == 1] = np.nan
-n_null_bins = np.nansum(null_D * coding.to_numpy()[None, :], axis=1)
-log(f"null: {a.n_null} random gene sets ({len(drivers)} genes each, matched on total coding sites in {len(edges) - 1} "
-    f"strata); coding bins per set median {np.median(n_null_bins):.0f} (real {int((D.is_driver.astype(bool) & coding).sum())})")
+# NOTE (27/11/2026): computed for the pooled design only (within_gene uses a within-gene permutation null instead).
+null_D = None
+if a.design == "pooled":
+    candidates = gene_sites[~gene_sites.index.isin(any_known_driver)]
+    if a.exclude_genes:
+        candidates = candidates[~candidates.index.isin(a.exclude_genes)]
+    # NOTE (27/11/2026): genes SORTED before drawing - iterating a Python set of strings changes order between processes
+    # (hash randomisation), so the first version drew different null gene sets at every run with the same --seed.
+    drivers_sorted = sorted(drivers)
+    candidates = candidates.sort_index()
+    log_all = np.log(pd.concat([candidates, gene_sites[drivers_sorted]]))
+    edges = np.unique(np.quantile(log_all, np.linspace(0, 1, a.n_strata + 1)))
+    stratum_of = lambda s: np.clip(np.searchsorted(edges, np.log(s), side="right") - 1, 0, len(edges) - 2)
+    cand_stratum = pd.Series(stratum_of(candidates.to_numpy()), index=candidates.index)
+    driver_strata = pd.Series(stratum_of(gene_sites[drivers_sorted].to_numpy())).value_counts().sort_index()
+    for k, n_need in driver_strata.items():
+        n_have = int((cand_stratum == k).sum())
+        if n_have < n_need:
+            raise SystemExit(f"ERROR: stratum {k} of total coding sites has {n_need} driver genes but only {n_have} candidate "
+                             f"genes: lower --n_strata")
+    cand_by_stratum = {k: cand_stratum.index[cand_stratum == k].to_numpy() for k in driver_strata.index}
+    null_sets, null_rows = [], []
+    for draw in range(a.n_null):
+        genes = np.concatenate([rng.choice(cand_by_stratum[k], n, replace=False) for k, n in driver_strata.items()])
+        null_sets.append(set(genes))
+        null_rows += [dict(draw=draw, gene=g) for g in genes]
+    pd.DataFrame(null_rows).to_csv(f"{a.out_dir}/null_gene_sets.tsv", sep="\t", index=False)
+    # null indicator per draw over the rows of D; real driver bins are removed from the null fits (NaN marks them)
+    null_D = np.empty((a.n_null, len(D)))
+    for draw, genes in enumerate(null_sets):
+        bins = set(gene_bins.loc[gene_bins.gene.isin(genes), "binID"])
+        null_D[draw] = D["binID"].isin(bins).to_numpy(float)
+    null_D[:, D["is_driver"].to_numpy() == 1] = np.nan
+    n_null_bins = np.nansum(null_D * coding.to_numpy()[None, :], axis=1)
+    log(f"null: {a.n_null} random gene sets ({len(drivers)} genes each, matched on total coding sites in {len(edges) - 1} "
+        f"strata); coding bins per set median {np.median(n_null_bins):.0f} (real {int((D.is_driver.astype(bool) & coding).sum())})")
 
 # ============================ GLM with several covariates, Newton-Raphson ============================
 def fit_glm(Xm, offset, family, y, n=None, max_iter=100, tol=1e-10):
@@ -304,6 +354,21 @@ def design(z, d):
     return np.column_stack([np.ones_like(z), z, d, z * d])
 
 TERMS = ["z", "D", "zD"]          # coefficient positions 1, 2, 3 of design(); z_driver = z + zD
+
+# NOTE (27/11/2026): within-gene design (Mundlak split of z into within-gene and between-gene parts)
+def design_within(z_w, z_b, d):
+    return np.column_stack([np.ones_like(z_w), z_w, z_b, d, z_w * d, z_b * d])
+
+TERMS_WITHIN = ["zw", "zb", "D", "zwD", "zbD"]   # positions 1..5 of design_within(); zw_driver = zw + zwD
+
+def split_within(z, unit):
+    """Between-gene part (mean of z over the bins of the unit) and within-gene part (z minus that mean)."""
+    z_b = pd.Series(z).groupby(unit).transform("mean").to_numpy()
+    return z - z_b, z_b
+
+def n_varying_units(z, unit):
+    """Number of units whose bins take >= 2 distinct values of z."""
+    return int(pd.Series(z).groupby(unit).nunique().gt(1).sum())
 
 def rank_normal(x):
     r = pd.Series(x).rank(method="average").to_numpy()
@@ -380,6 +445,50 @@ for feat in FEATS:
         else:
             ntot = y + sub[other].to_numpy(float)
             off = np.log(sub[num].to_numpy(float) / sub[den].to_numpy(float))
+
+        # ---- NOTE (27/11/2026): within-gene design ----
+        if a.design == "within_gene":
+            unit = sub["gene_unit"].to_numpy()
+            z_w, z_b = split_within(z, unit)
+            n_vary = n_varying_units(z[d == 1], unit[d == 1])
+            var_drv = np.var(z[d == 1])
+            base.update(n_varying_driver_genes=n_vary,
+                        within_share_driver=float(np.var(z_w[d == 1]) / var_drv) if var_drv > 0 else np.nan)
+            if n_vary < a.min_varying_genes:
+                log(f"WARNING: {feat} {eff}: only {n_vary} driver genes vary in the feature inside the gene "
+                    f"(< --min_varying_genes {a.min_varying_genes}): zwD not tested")
+                rows_out.append(dict(**base, term="not_testable"))
+                continue
+            Xm = design_within(z_w, z_b, d)
+            fit_rows = lambda r: fit_glm(Xm[r], off[r], family, y[r], None if ntot is None else ntot[r])
+            est = fit_rows(np.arange(len(sub)))
+            nd_blocks, d_units = make_units(sub["chr"].to_numpy(), d, sub["driver_cluster"].to_numpy(), a.block_bins)
+            boot = bootstrap(fit_rows, nd_blocks, d_units, a.n_boot, Xm.shape[1])
+            # null: z permuted among the bins of each driver gene (gene means unchanged -> z_b unchanged)
+            perm_groups = [g for g in pd.Series(np.flatnonzero(d == 1)).groupby(unit[d == 1]).apply(np.array) if len(g) > 1]
+            perm_est = np.full(a.n_perm, np.nan)
+            for i in range(a.n_perm):
+                z_perm = z.copy()
+                for rows in perm_groups:
+                    z_perm[rows] = rng.permutation(z[rows])
+                perm_est[i] = fit_glm(design_within(z_perm - z_b, z_b, d), off, family, y, ntot)[4]
+                null_out.append(dict(feature=feat, effect=eff, draw=i, estimate=perm_est[i]))
+            good_perm = perm_est[np.isfinite(perm_est)]
+            for k, term in enumerate(TERMS_WITHIN, start=1):
+                row = dict(**base, term=term, **summarise(est[k], boot[:, k]))
+                if term == "zwD":
+                    row["mde80"] = (norm.ppf(0.975) + norm.ppf(0.8)) * row["se_boot"]
+                    row["n_perm_ok"] = len(good_perm)
+                    if len(good_perm) >= 0.9 * a.n_perm and np.isfinite(est[k]):
+                        row["perm_mean"] = good_perm.mean(); row["perm_sd"] = good_perm.std(ddof=1)
+                        row["p_perm"] = (1 + np.sum(np.abs(good_perm) >= abs(est[k]))) / (1 + len(good_perm))
+                    else:
+                        log(f"WARNING: {feat} {eff}: only {len(good_perm)} of {a.n_perm} permutation fits usable: "
+                            f"p_perm not computed")
+                rows_out.append(row)
+            rows_out.append(dict(**base, term="zw_driver", **summarise(est[1] + est[4], boot[:, 1] + boot[:, 4])))
+            continue
+
         Xm = design(z, d)
         fit_rows = lambda r: fit_glm(Xm[r], off[r], family, y[r], None if ntot is None else ntot[r])
         est = fit_rows(np.arange(len(sub)))
@@ -416,15 +525,24 @@ for feat in FEATS:
     sub = D.loc[keep]
     z = rank_normal(sub[feat].to_numpy())
     d = sub["is_driver"].to_numpy()
-    if len(np.unique(z[d == 1])) >= a.min_driver_levels:
+    # NOTE (27/11/2026): within_gene design -> placebo of the zwD term (position 4 of design_within)
+    testable = len(np.unique(z[d == 1])) >= a.min_driver_levels
+    if a.design == "within_gene":
+        unit = sub["gene_unit"].to_numpy()
+        z_w, z_b = split_within(z, unit)
+        testable = testable and n_varying_units(z[d == 1], unit[d == 1]) >= a.min_varying_genes
+        Xm_placebo, term_pos = design_within(z_w, z_b, d), 4
+    else:
+        Xm_placebo, term_pos = design(z, d), 3
+    if testable:
         syn = sub["mut_n_syn"].to_numpy().astype(int)
-        off = np.zeros(len(sub)); ntot = syn.astype(float); Xm = design(z, d)
+        off = np.zeros(len(sub)); ntot = syn.astype(float); Xm = Xm_placebo
         nd_blocks, d_units = make_units(sub["chr"].to_numpy(), d, sub["driver_cluster"].to_numpy(), a.block_bins)
         for split in range(a.n_placebo):
             half_a = rng.binomial(syn, 0.5).astype(float)
             fr = lambda r: fit_glm(Xm[r], off[r], "binomial", half_a[r], ntot[r])
             est = fr(np.arange(len(sub)))
-            s = summarise(est[3], bootstrap(fr, nd_blocks, d_units, a.n_boot_placebo, Xm.shape[1])[:, 3])
+            s = summarise(est[term_pos], bootstrap(fr, nd_blocks, d_units, a.n_boot_placebo, Xm.shape[1])[:, term_pos])
             placebo_rows.append(dict(feature=feat, split=split, estimate=s["estimate"], se_boot=s["se_boot"], p=s["p"]))
     log(f"done {feat}")
 
@@ -441,6 +559,11 @@ for (eff, term), g in E[E["term"] != "not_testable"].groupby(["effect", "term"])
         g_n = g[g["p_null"].notna()]
         if len(g_n):
             E.loc[g_n.index, "q_null"] = bh(g_n["p_null"].to_numpy())
+    # NOTE (27/11/2026): within_gene design: BH of the within-gene permutation p
+    if "p_perm" in g.columns:
+        g_n = g[g["p_perm"].notna()]
+        if len(g_n):
+            E.loc[g_n.index, "q_perm"] = bh(g_n["p_perm"].to_numpy())
 untrusted = E[(E["term"] != "not_testable") & E["p"].isna()]
 if len(untrusted):
     log(f"WARNING: {len(untrusted)} rows with < 90% converged bootstrap replicates (SE/CI/p = NaN): "
@@ -456,4 +579,5 @@ PS.to_csv(f"{a.out_dir}/placebo_summary.tsv", sep="\t", index=False)
 log(f"placebo zD: false-positive rate at p < 0.05 = {(P['p'].dropna() < 0.05).mean():.3f} (expected 0.05)")
 pos = E[(E.term == "D") & (E.effect != "supply")].groupby("effect")["estimate"].median()
 log("positive control, median driver excess (term D) over features: " + ", ".join(f"{k} {v:+.3f}" for k, v in pos.items()))
-log(f"written {a.out_dir}/effects.tsv, null_draws.tsv, null_gene_sets.tsv, driver_units.tsv, placebo*.tsv")
+log(f"written {a.out_dir}/effects.tsv, null_draws.tsv (within_gene: permutation draws), driver_units.tsv, placebo*.tsv"
+    + (", null_gene_sets.tsv" if a.design == "pooled" else ""))
