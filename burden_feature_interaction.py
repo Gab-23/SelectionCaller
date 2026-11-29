@@ -79,7 +79,9 @@ log(f"{len(D)} bins, {len(FEATS)} features + {len(CONTROLS)} controls; dropped {
 # coding bins only (mutations exist only there)
 C = D[D.sites_syn.fillna(0) > 0].reset_index(drop=True)
 CHROMS = sorted(C.chr.unique(), key=chrom_key)
-CHR_CODE = pd.Categorical(C.chr, categories=CHROMS).codes
+# NOTE (29/11/2026): category codes are int8: CHR_CODE * N_DEC overflowed for chromosome codes > 12 (negative cell
+# indices; second BRCA run crashed). Cast to int64.
+CHR_CODE = pd.Categorical(C.chr, categories=CHROMS).codes.astype(np.int64)
 N_CHR = len(CHROMS)
 POS = pd.Series(np.arange(len(C)), index=C.binID)
 log(f"coding bins: {len(C)} on {N_CHR} chromosomes")
@@ -99,6 +101,18 @@ with np.errstate(divide="ignore"):
     LB = np.where(other > 0, np.log(other), np.nan)                          # patients x chromosomes
 log(f"burden (events per patient): median {np.median(M.sum(1)):.0f}, 5-95% {np.percentile(M.sum(1), 5):.0f}-"
     f"{np.percentile(M.sum(1), 95):.0f}; patient x chromosome rows with 0 burden elsewhere: {int(np.isnan(LB).sum())}")
+# NOTE (29/11/2026): patients with an undefined LOCO burden on any chromosome (all their events on one chromosome) are
+# dropped entirely: the permutation moves whole burden profiles between patients, and their NaN would land on other
+# patients' rows and break every permuted fit (BRCA run: all permutations failed). Logged.
+keep_pat = np.isfinite(LB).all(axis=1)
+if not keep_pat.all():
+    log(f"patients dropped (undefined burden on some chromosome): {int((~keep_pat).sum())} of {len(PATIENTS)}: "
+        f"{PATIENTS[~keep_pat].tolist()}")
+    new_index = np.full(len(PATIENTS), -1); new_index[keep_pat] = np.arange(int(keep_pat.sum()))
+    E["p"] = new_index[E.p.to_numpy()]
+    n_ev = len(E); E = E[E.p >= 0]
+    log(f"events of the dropped patients removed: {n_ev - len(E)}")
+    PATIENTS, LB = PATIENTS[keep_pat], LB[keep_pat]
 EV = {cls: E[E.cls == cls][["p", "b"]].to_numpy() for cls in ("syn", "mis", "trunc")}
 
 # ============================ Poisson IRLS with offset (4 parameters) ============================
