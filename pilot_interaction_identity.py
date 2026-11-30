@@ -47,6 +47,21 @@ Outputs (in --out_dir)
                            constant rate), of the background offset alone on the contrast class, and of the selection
                            model on top of it
   label_vs_prior_<contrast>.tsv  crosstab of the new labels vs the prior labels (only with --labels)
+NOTE (30/11/2026, Gab: "two-part model", supply x selection with selection fixed to 1 on synonymous): two additions,
+defaults unchanged.
+  --exposure_file  bin_weighted_sites.tsv of context_weighted_sites.py: the context-weighted sites wsites_syn / wsites_mis
+                   / wsites_trunc replace sites_* as exposure (offsets and the sites > 0 filter). In the class interaction
+                   tests this removed the GC / replication-timing "selection" (sequence context), which the 1 Mb chained
+                   run of 23/11 still called S.
+  --driver_check   diagnostic, labels NEVER used in training: does the selection part find the selected genes?
+                   selection multiplier of a bin = out-of-fold prediction of the selection model / its offset (background
+                   x class scale), mean over seeds; also the background's own out-of-fold log-rate (is the syn-trained
+                   background itself driver-like = sponge?). Driver bins = dist.to.closest.OG/TSG == 0 (cohort IntOGen,
+                   as driver_separability.py); groups any / OG / TSG vs other bins of the model. Metrics: AUC, AP / base
+                   rate. Nulls: (a) circular shift of the driver labels along the genome-ordered bins (N_LABEL_SHIFTS),
+                   (b) the same AUC computed on each parametric-bootstrap null rerun (no selection simulated).
+                   Output: driver_check.tsv (contrast, score, group, n_driver_bins, auc, ap_over_base, p_shift,
+                   null_boot_auc_mean, null_boot_auc_q95, p_boot) and selection_multiplier.tsv (per bin).
 Usage (cluster, pilot env, from the root of the repository)
   python pilot_interaction_identity.py --dataset data/feature_matrix/<1 Mb dataset> --gene_na_to_zero \
       --labels config/predictor_identity_labels.tsv --block_bins 2 --max_buffer_bins 2 --out_dir <dir>
@@ -55,6 +70,7 @@ import argparse, os, sys, time
 import numpy as np, pandas as pd
 import xgboost as xgb
 from scipy.stats import spearmanr
+from sklearn.metrics import roc_auc_score, average_precision_score
 
 sys.path.insert(0, os.getcwd())
 try:
@@ -78,6 +94,10 @@ p.add_argument("--n_null", type=int, default=20, help="parametric-bootstrap reru
 p.add_argument("--alpha", type=float, default=0.05, help="uncorrected empirical p threshold of the selection model")
 p.add_argument("--random_seed", type=int, default=1, help="shadows and simulated null counts")
 p.add_argument("--out_dir", default="chained_identity")
+p.add_argument("--exposure_file", default=None,
+               help="NOTE (30/11/2026): bin_weighted_sites.tsv (context_weighted_sites.py); wsites_* replace sites_* as exposure")
+p.add_argument("--driver_check", action="store_true",
+               help="NOTE (30/11/2026): AUC/AP of the out-of-fold selection multiplier on cohort OG/TSG bins (diagnostic only)")
 a = p.parse_args()
 if 1 / (1 + a.n_null) >= a.alpha:
     sys.exit(f"--n_null {a.n_null}: the smallest possible p_sel is 1/(1+n_null) = {1 / (1 + a.n_null):.3f} >= --alpha "
@@ -95,6 +115,16 @@ XGB_PARAMS = dict(max_depth=5, eta=0.05, subsample=0.8, colsample_bytree=0.8, mi
 
 # ============================ data and feature set (same rules as pilot_predictor_identity.py) ============================
 D = pd.read_csv(a.dataset, sep="\t")
+if a.exposure_file:  # NOTE (30/11/2026): context-weighted exposure; wsites_* are excluded from the features (EXPOSURE)
+    W = pd.read_csv(a.exposure_file, sep="\t", dtype={"binID": str})
+    need = ["binID", "wsites_syn", "wsites_mis", "wsites_trunc"]
+    missing = [c for c in need if c not in W.columns]
+    if missing:
+        sys.exit(f"ERROR: {a.exposure_file} lacks {missing} (expected bin_weighted_sites.tsv of context_weighted_sites.py)")
+    D = D.merge(W[need], on="binID", how="left")
+    log(f"--exposure_file: {len(W)} bins; dataset bins without weighted sites: {int(D['wsites_syn'].isna().sum())} "
+        f"(removed below by the sites > 0 filter)")
+    TARGETS = {k: (v[0], "w" + v[1]) for k, v in TARGETS.items()}
 D["chr"] = D["binID"].str.split("_").str[0]
 D["idx"] = D["binID"].str.split("_").str[1].astype(int)
 chrom_order = lambda v: int(v) if str(v).isdigit() else 100 + ord(str(v)[0])
@@ -148,6 +178,28 @@ def corr_len(y, max_lag=3000):
     return max_lag
 
 
+N_LABEL_SHIFTS = 1000   # NOTE (30/11/2026): circular shifts of the driver labels (driver_check)
+
+
+def driver_scores(score, flags, rng_local):
+    """NOTE (30/11/2026). AUC and AP of a per-bin score for each driver group; p by circular shift of the labels along
+    the genome-ordered bins (keeps the clustering of driver bins). Returns a list of dicts."""
+    out = []
+    n = len(score)
+    min_shift = max(1, n // 20)
+    shifts = rng_local.integers(min_shift, n - min_shift, N_LABEL_SHIFTS)
+    for group, is_driver in flags.items():
+        y = is_driver.astype(int)
+        if y.sum() < 10:
+            continue
+        auc = roc_auc_score(y, score)
+        null = np.array([roc_auc_score(np.roll(y, k), score) for k in shifts])
+        out.append(dict(group=group, n_driver_bins=int(y.sum()), auc=auc,
+                        ap_over_base=average_precision_score(y, score) / y.mean(),
+                        p_shift=(1 + np.sum(np.abs(null - 0.5) >= abs(auc - 0.5))) / (1 + N_LABEL_SHIFTS)))
+    return out
+
+
 def fit_poisson(X, y, log_offset, seed):
     params = dict(XGB_PARAMS, objective="count:poisson", nthread=a.n_jobs, seed=seed)
     return xgb.train(params, xgb.DMatrix(X, label=y, base_margin=log_offset), num_boost_round=a.n_trees)
@@ -155,6 +207,7 @@ def fit_poisson(X, y, log_offset, seed):
 
 rng = np.random.default_rng(a.random_seed)
 result_rows, null_rows, fit_rows = [], [], []
+check_rows, mult_tabs = [], []   # NOTE (30/11/2026): driver_check
 for contrast in a.contrasts:
     syn_count, syn_sites = TARGETS["mut_syn"]
     con_count, con_sites = TARGETS[contrast]
@@ -222,6 +275,8 @@ for contrast in a.contrasts:
             pred_con[te] = booster.predict(dte)
             pred_off[te] = np.exp(offset[te])
         out = (imp_bg / n_bins, imp_sel / n_bins, shap_sel)
+        # NOTE (30/11/2026): out-of-fold selection multiplier (selection prediction / its offset) and background log-rate
+        out = out + (np.log(pred_con / pred_off), bg_lograte)
         if want_fit:
             const_syn = s_syn * y_syn.sum() / s_syn.sum()
             const_con = s_con * y_con.sum() / s_con.sum()
@@ -233,9 +288,11 @@ for contrast in a.contrasts:
 
     # observed data, every seed
     imp_bg_s, imp_sel_s, shap_sum = [], [], np.zeros((n_bins, k))
+    log_mult_sum, bg_lograte_sum = np.zeros(n_bins), np.zeros(n_bins)   # NOTE (30/11/2026)
     for seed in a.seeds:
-        imp_bg, imp_sel, shap_sel, fit = chained(y_syn_obs, y_con_obs, seed, want_fit=True)
+        imp_bg, imp_sel, shap_sel, log_mult, bg_lograte, fit = chained(y_syn_obs, y_con_obs, seed, want_fit=True)
         imp_bg_s.append(imp_bg); imp_sel_s.append(imp_sel); shap_sum += shap_sel
+        log_mult_sum += log_mult; bg_lograte_sum += bg_lograte
         fit_rows.append(dict(contrast=contrast, seed=seed, n_bins=n_bins, **fit))
         log(f"  seed {seed}: deviance explained: background on synonymous {fit['dev_expl_bg_on_syn']:.4f}, background "
             f"offset on {contrast} {fit['dev_expl_bg_offset_on_contrast']:.4f}, selection model on top "
@@ -252,16 +309,50 @@ for contrast in a.contrasts:
     mu_con_null = s_con * gen_rate * y_con_obs.sum() / (s_con * gen_rate).sum()
     log(f"  null generator (background only, no selection): expected totals syn {mu_syn_null.sum():.0f} (observed "
         f"{y_syn_obs.sum():.0f}), {contrast} {mu_con_null.sum():.0f} (observed {y_con_obs.sum():.0f})")
-    imp_sel_null = []
+    # NOTE (30/11/2026): driver flags of the bins of this contrast (labels only for the diagnostic)
+    if a.driver_check:
+        for col in ("dist.to.closest.OG", "dist.to.closest.TSG"):
+            if col not in d.columns:
+                sys.exit(f"ERROR: --driver_check needs {col} in the dataset")
+        flags = {"OG": (d["dist.to.closest.OG"] == 0).to_numpy(), "TSG": (d["dist.to.closest.TSG"] == 0).to_numpy()}
+        flags["any"] = flags["OG"] | flags["TSG"]
+        log_mult_obs = log_mult_sum / len(a.seeds)
+        bg_lograte_obs = bg_lograte_sum / len(a.seeds)
+    imp_sel_null, null_auc = [], {"selection_multiplier": [], "background_lograte": []}
     for r in range(a.n_null):
         y_syn_sim = rng.poisson(mu_syn_null).astype(float)
         y_con_sim = rng.poisson(mu_con_null).astype(float)
-        imp_sel_r = np.mean([chained(y_syn_sim, y_con_sim, seed)[1] for seed in a.seeds], axis=0)
+        runs = [chained(y_syn_sim, y_con_sim, seed) for seed in a.seeds]
+        imp_sel_r = np.mean([run[1] for run in runs], axis=0)
         imp_sel_null.append(imp_sel_r)
+        if a.driver_check:   # NOTE (30/11/2026): AUC (group any) of the scores when no selection exists
+            null_auc["selection_multiplier"].append(
+                {g: roc_auc_score(f.astype(int), np.mean([run[3] for run in runs], axis=0))
+                 for g, f in flags.items() if f.sum() >= 10})
+            null_auc["background_lograte"].append(
+                {g: roc_auc_score(f.astype(int), np.mean([run[4] for run in runs], axis=0))
+                 for g, f in flags.items() if f.sum() >= 10})
         for j, name in enumerate(names):
             null_rows.append(dict(contrast=contrast, feature=name, null_rep=r, imp_sel=imp_sel_r[j]))
         log(f"  null {r + 1}/{a.n_null} done")
     imp_sel_null = np.array(imp_sel_null)
+
+    # NOTE (30/11/2026): driver diagnostic on the observed out-of-fold scores
+    if a.driver_check:
+        rng_check = np.random.default_rng(a.random_seed + 1)
+        for score_name, score in (("selection_multiplier", log_mult_obs), ("background_lograte", bg_lograte_obs)):
+            for row in driver_scores(score, flags, rng_check):
+                boot = np.array([nb[row["group"]] for nb in null_auc[score_name]])
+                row.update(contrast=contrast, score=score_name, null_boot_auc_mean=boot.mean(),
+                           null_boot_auc_q95=np.quantile(boot, 0.95),
+                           p_boot=(1 + np.sum(np.abs(boot - 0.5) >= abs(row["auc"] - 0.5))) / (1 + len(boot)))
+                check_rows.append(row)
+                log(f"  driver check {contrast} {score_name} {row['group']} ({row['n_driver_bins']} bins): AUC "
+                    f"{row['auc']:.3f} (p_shift {row['p_shift']:.3f}; null bootstrap mean {row['null_boot_auc_mean']:.3f}, "
+                    f"q95 {row['null_boot_auc_q95']:.3f}, p_boot {row['p_boot']:.3f}), AP {row['ap_over_base']:.1f}x base")
+        mult_tabs.append(pd.DataFrame({"contrast": contrast, "binID": d["binID"], "log_selection_multiplier": log_mult_obs,
+                                       "background_lograte": bg_lograte_obs, "driver_OG": flags["OG"],
+                                       "driver_TSG": flags["TSG"]}))
 
     # thresholds and labels
     thr_bg = imp_bg[is_shadow].max()
@@ -292,4 +383,8 @@ for contrast in a.contrasts:
 pd.DataFrame(result_rows).to_csv(f"{a.out_dir}/chained_identity.tsv", sep="\t", index=False)
 pd.DataFrame(null_rows).to_csv(f"{a.out_dir}/chained_null.tsv", sep="\t", index=False)
 pd.DataFrame(fit_rows).to_csv(f"{a.out_dir}/model_fit.tsv", sep="\t", index=False)
+if a.driver_check:   # NOTE (30/11/2026)
+    pd.DataFrame(check_rows).to_csv(f"{a.out_dir}/driver_check.tsv", sep="\t", index=False)
+    pd.concat(mult_tabs).to_csv(f"{a.out_dir}/selection_multiplier.tsv", sep="\t", index=False)
+    log(f"written driver_check.tsv, selection_multiplier.tsv in {a.out_dir}")
 log(f"written chained_identity.tsv, chained_null.tsv, model_fit.tsv in {a.out_dir}")
