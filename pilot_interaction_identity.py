@@ -62,6 +62,23 @@ defaults unchanged.
                    (b) the same AUC computed on each parametric-bootstrap null rerun (no selection simulated).
                    Output: driver_check.tsv (contrast, score, group, n_driver_bins, auc, ap_over_base, p_shift,
                    null_boot_auc_mean, null_boot_auc_q95, p_boot) and selection_multiplier.tsv (per bin).
+NOTE (30/11/2026, Gab: robustness, multiple testing): two more additions, defaults unchanged.
+  --null_seeds     seeds of the null reruns (default: the same as --seeds). With fewer seeds than the observed run the
+                   null importances vary more than the observed seed mean: p values become conservative.
+  Corrected p values (new columns of chained_identity.tsv, over the REAL features of a contrast, shadows excluded):
+    p_sel_bh    Benjamini-Hochberg of p_sel.
+    p_sel_maxT  family-wise (Westfall-Young max-T, single step): every null rerun gives z_rj = (imp_null_rj - mean_j) /
+                sd_j (mean, sd of feature j over the null reruns), M_r = max_j z_rj; p_sel_maxT_j =
+                (1 + #{r: M_r >= z_sel_j}) / (1 + n_null). Standardising puts features with different null scales on one
+                ruler. Smallest possible value 1 / (1 + n_null): use n_null >= 100 for this to be informative.
+    sel_sig_maxT / label_maxT  as sel_sig / label, with p_sel_maxT in place of p_sel (shadow rule unchanged).
+NOTE (30/11/2026, Gab: speed): two more options, defaults unchanged (outputs byte-identical without them).
+  --null_workers N    the null reruns are fitted N at a time in threads (XGBoost releases the GIL), each with
+                      max(1, n_jobs // N) XGBoost threads. The simulated counts are drawn BEFORE, in the same order as the
+                      sequential loop, so results do not depend on N (tested: N = 1 vs 4 identical on toy data).
+  --rng_per_contrast  each contrast gets its own random generator, seeded with (random_seed, fixed code of the contrast),
+                      so a run with --contrasts mut_trunc alone gives the same shadows / nulls / results as the combined
+                      run (tested). Off by default: one generator shared in order by the contrasts (earlier runs).
 Usage (cluster, pilot env, from the root of the repository)
   python pilot_interaction_identity.py --dataset data/feature_matrix/<1 Mb dataset> --gene_na_to_zero \
       --labels config/predictor_identity_labels.tsv --block_bins 2 --max_buffer_bins 2 --out_dir <dir>
@@ -71,6 +88,7 @@ import numpy as np, pandas as pd
 import xgboost as xgb
 from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score, average_precision_score
+from joblib import Parallel, delayed   # NOTE (30/11/2026): --null_workers
 
 sys.path.insert(0, os.getcwd())
 try:
@@ -90,9 +108,15 @@ p.add_argument("--max_buffer_bins", type=int, default=2)
 p.add_argument("--n_trees", type=int, default=300)
 p.add_argument("--n_jobs", type=int, default=4)
 p.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
+p.add_argument("--null_seeds", type=int, nargs="+", default=None,
+               help="NOTE (30/11/2026): seeds of the null reruns (default: --seeds); fewer = faster, conservative p")
 p.add_argument("--n_null", type=int, default=20, help="parametric-bootstrap reruns (null of the selection model)")
 p.add_argument("--alpha", type=float, default=0.05, help="uncorrected empirical p threshold of the selection model")
 p.add_argument("--random_seed", type=int, default=1, help="shadows and simulated null counts")
+p.add_argument("--null_workers", type=int, default=1,
+               help="NOTE (30/11/2026): null reruns fitted in parallel threads (results independent of this value)")
+p.add_argument("--rng_per_contrast", action="store_true",
+               help="NOTE (30/11/2026): one generator per contrast, so contrasts can run as separate jobs")
 p.add_argument("--out_dir", default="chained_identity")
 p.add_argument("--exposure_file", default=None,
                help="NOTE (30/11/2026): bin_weighted_sites.tsv (context_weighted_sites.py); wsites_* replace sites_* as exposure")
@@ -102,6 +126,7 @@ a = p.parse_args()
 if 1 / (1 + a.n_null) >= a.alpha:
     sys.exit(f"--n_null {a.n_null}: the smallest possible p_sel is 1/(1+n_null) = {1 / (1 + a.n_null):.3f} >= --alpha "
              f"{a.alpha}: no feature could ever be called S; use n_null >= {int(np.ceil(1 / a.alpha))}")
+null_seeds = a.null_seeds if a.null_seeds is not None else a.seeds   # NOTE (30/11/2026)
 os.makedirs(a.out_dir, exist_ok=True)
 t0 = time.time()
 def log(msg): print(f"[{time.time() - t0:.0f}s] {msg}", flush=True)
@@ -200,15 +225,19 @@ def driver_scores(score, flags, rng_local):
     return out
 
 
-def fit_poisson(X, y, log_offset, seed):
-    params = dict(XGB_PARAMS, objective="count:poisson", nthread=a.n_jobs, seed=seed)
+def fit_poisson(X, y, log_offset, seed, nthread=None):
+    # NOTE (30/11/2026): nthread per call (null reruns in parallel threads); default a.n_jobs as before
+    params = dict(XGB_PARAMS, objective="count:poisson", nthread=a.n_jobs if nthread is None else nthread, seed=seed)
     return xgb.train(params, xgb.DMatrix(X, label=y, base_margin=log_offset), num_boost_round=a.n_trees)
 
 
 rng = np.random.default_rng(a.random_seed)
 result_rows, null_rows, fit_rows = [], [], []
 check_rows, mult_tabs = [], []   # NOTE (30/11/2026): driver_check
+CONTRAST_CODE = {"mut_mis": 1, "mut_trunc": 2}   # NOTE (30/11/2026): fixed codes for --rng_per_contrast
 for contrast in a.contrasts:
+    if a.rng_per_contrast:
+        rng = np.random.default_rng([a.random_seed, CONTRAST_CODE[contrast]])
     syn_count, syn_sites = TARGETS["mut_syn"]
     con_count, con_sites = TARGETS[contrast]
     keep = ((D["cds_bp"] >= a.min_exonic_bp) & (D[syn_sites] > 0) & (D[con_sites] > 0)
@@ -246,7 +275,7 @@ for contrast in a.contrasts:
         sys.exit(f"{contrast}: {int((~tested).sum())} bins are in no test fold: the importances would be wrong")
     log(f"  buffer {buffer} bins, {len(folds)} folds, {len(FEATS)} features + {len(shadow_names)} shadows, seeds {a.seeds}")
 
-    def chained(y_syn, y_con, seed, want_fit=False):
+    def chained(y_syn, y_con, seed, want_fit=False, nthread=None):
         """Both models, out of fold. Returns imp_bg, imp_sel (mean |SHAP| over held-out bins), the held-out SHAP of the
         selection model (for the direction) and, with want_fit, the held-out deviances."""
         # 1. background model on synonymous counts; out-of-fold log-rate per site (without the offset) for every bin
@@ -254,7 +283,7 @@ for contrast in a.contrasts:
         pred_syn = np.full(n_bins, np.nan)
         for tr, te in folds:
             syn_mean = np.log(max(y_syn[tr].sum(), 1e-12) / s_syn[tr].sum())
-            booster = fit_poisson(X[tr], y_syn[tr], np.log(s_syn[tr]) + syn_mean, seed)
+            booster = fit_poisson(X[tr], y_syn[tr], np.log(s_syn[tr]) + syn_mean, seed, nthread)
             # margin = syn_mean only (no sites): the prediction is the log rate per site of the held-out bins
             dte = xgb.DMatrix(X[te], base_margin=np.full(len(te), syn_mean))
             bg_lograte[te] = booster.predict(dte, output_margin=True)
@@ -267,7 +296,7 @@ for contrast in a.contrasts:
         for tr, te in folds:
             scale = np.log(max(y_con[tr].sum(), 1e-12) / expected[tr].sum())      # class mean on top of the background
             offset = np.log(expected) + scale
-            booster = fit_poisson(X[tr], y_con[tr], offset[tr], seed)
+            booster = fit_poisson(X[tr], y_con[tr], offset[tr], seed, nthread)
             dte = xgb.DMatrix(X[te], base_margin=offset[te])
             phi = booster.predict(dte, pred_contribs=True)[:, :k]
             imp_sel += np.abs(phi).sum(axis=0)
@@ -319,10 +348,26 @@ for contrast in a.contrasts:
         log_mult_obs = log_mult_sum / len(a.seeds)
         bg_lograte_obs = bg_lograte_sum / len(a.seeds)
     imp_sel_null, null_auc = [], {"selection_multiplier": [], "background_lograte": []}
+    # NOTE (30/11/2026): simulated counts drawn first, in the order of the old sequential loop (syn then contrast per
+    # rerun), then the reruns are fitted in parallel threads (--null_workers); the results do not depend on the workers
+    sims = []
     for r in range(a.n_null):
         y_syn_sim = rng.poisson(mu_syn_null).astype(float)
         y_con_sim = rng.poisson(mu_con_null).astype(float)
-        runs = [chained(y_syn_sim, y_con_sim, seed) for seed in a.seeds]
+        sims.append((y_syn_sim, y_con_sim))
+    threads_per_worker = max(1, a.n_jobs // a.null_workers)
+
+    def one_null(r):
+        y_syn_sim, y_con_sim = sims[r]
+        return [chained(y_syn_sim, y_con_sim, seed, nthread=threads_per_worker) for seed in null_seeds]
+
+    if a.null_workers > 1:
+        log(f"  {a.n_null} null reruns on {a.null_workers} threads x {threads_per_worker} XGBoost threads")
+        all_runs = Parallel(n_jobs=a.null_workers, backend="threading")(delayed(one_null)(r) for r in range(a.n_null))
+    else:
+        all_runs = None    # sequential, as before (fitted inside the loop below)
+    for r in range(a.n_null):
+        runs = all_runs[r] if all_runs is not None else one_null(r)   # NOTE (30/11/2026): --null_seeds
         imp_sel_r = np.mean([run[1] for run in runs], axis=0)
         imp_sel_null.append(imp_sel_r)
         if a.driver_check:   # NOTE (30/11/2026): AUC (group any) of the scores when no selection exists
@@ -359,10 +404,35 @@ for contrast in a.contrasts:
     thr_sel = imp_sel[is_shadow].max()
     p_sel = (1 + (imp_sel_null >= imp_sel).sum(axis=0)) / (1 + a.n_null)
     z_sel = (imp_sel - imp_sel_null.mean(axis=0)) / imp_sel_null.std(axis=0, ddof=1)
+    # NOTE (30/11/2026): corrected p values over the real features (shadows excluded): BH and max-T (see header)
+    real_j = np.where(~is_shadow)[0]
+    null_mean, null_sd = imp_sel_null.mean(axis=0), imp_sel_null.std(axis=0, ddof=1)
+    null_sd_safe = np.where(null_sd > 0, null_sd, np.nan)   # a feature never used in the nulls has sd 0: left out of the max
+    z_null = (imp_sel_null[:, real_j] - null_mean[real_j]) / null_sd_safe[real_j]
+    max_null = np.nanmax(z_null, axis=1)                   # one maximum per null rerun
+    z_obs = (imp_sel - null_mean) / null_sd_safe
+    p_maxT = np.full(k, np.nan)
+    for j in real_j:
+        if np.isnan(z_obs[j]):   # null sd 0: the observed importance is compared with the constant null directly
+            p_maxT[j] = 1.0 if imp_sel[j] <= null_mean[j] else 1 / (1 + a.n_null)
+        else:
+            p_maxT[j] = (1 + np.sum(max_null >= z_obs[j])) / (1 + a.n_null)
+    p_bh = np.full(k, np.nan)
+    order = real_j[np.argsort(p_sel[real_j])]
+    m = len(real_j)
+    ranked = p_sel[order] * m / np.arange(1, m + 1)
+    p_bh[order] = np.minimum(1.0, np.minimum.accumulate(ranked[::-1])[::-1])
+    n_sd0 = int(np.sum(null_sd[real_j] == 0))
+    if n_sd0:
+        log(f"  {contrast}: {n_sd0} real features with null sd 0 (never used in the null reruns): left out of the max-T")
     for j, name in enumerate(names):
         bg_sig = bool(imp_bg[j] > thr_bg)
         sel_sig = bool(imp_sel[j] > thr_sel and p_sel[j] < a.alpha)
         label = {(True, False): "O", (False, True): "S", (True, True): "both", (False, False): "none"}[(bg_sig, sel_sig)]
+        # NOTE (30/11/2026): same rule with the family-wise max-T p (NaN for shadows)
+        sel_sig_maxT = bool(imp_sel[j] > thr_sel and p_maxT[j] < a.alpha) if not is_shadow[j] else False
+        label_maxT = {(True, False): "O", (False, True): "S", (True, True): "both",
+                      (False, False): "none"}[(bg_sig, sel_sig_maxT)]
         xj = X[:, j]; ok = ~np.isnan(xj)
         direction = spearmanr(xj[ok], shap_mean[ok, j])[0] if ok.sum() > 2 else np.nan
         prior = (L.loc[name, contrast].strip().upper() if (L is not None and name in L.index) else "")
@@ -370,11 +440,15 @@ for contrast in a.contrasts:
                                 imp_bg=imp_bg[j], imp_bg_sd=imp_bg_s[:, j].std(ddof=1), thr_bg=thr_bg, bg_sig=bg_sig,
                                 imp_sel=imp_sel[j], imp_sel_sd=imp_sel_s[:, j].std(ddof=1), thr_sel=thr_sel,
                                 imp_sel_null_mean=imp_sel_null[:, j].mean(), p_sel=p_sel[j], z_sel=z_sel[j],
-                                sel_sig=sel_sig, direction=direction, label=label, prior_label=prior))
+                                sel_sig=sel_sig, direction=direction, label=label, prior_label=prior,
+                                p_sel_bh=p_bh[j], p_sel_maxT=p_maxT[j], sel_sig_maxT=sel_sig_maxT,
+                                label_maxT=label_maxT))   # NOTE (30/11/2026)
     R = pd.DataFrame([r for r in result_rows if r["contrast"] == contrast])
     real, shad = R[~R["shadow"]], R[R["shadow"]]
     log(f"  {contrast}: labels {real['label'].value_counts().to_dict()}; shadows with p_sel < {a.alpha}: "
         f"{int((shad['p_sel'] < a.alpha).sum())} of {len(shad)} (shadows can never pass the max-of-shadows rule)")
+    log(f"  {contrast}: labels with max-T p (family-wise) {real['label_maxT'].value_counts().to_dict()}; "
+        f"S/both with max-T: {sorted(real.loc[real['label_maxT'].isin(['S', 'both']), 'feature'])}")   # NOTE (30/11/2026)
     if L is not None:
         T = pd.crosstab(real["prior_label"], real["label"])
         T.to_csv(f"{a.out_dir}/label_vs_prior_{contrast}.tsv", sep="\t")
