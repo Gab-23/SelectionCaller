@@ -31,6 +31,17 @@ Outputs: analyses/v4/<C>/20000bp/pca_gene_axis/
   pc_vs_gene_presence.tsv (bin_set, pc, reference, spearman)
   loadings.tsv            (bin_set, feature, PC1..PC5)
   printed summary: variance of PC1-10, correlation table, top 12 loadings of PC1-PC3 per bin set.
+
+NOTE (30/11/2026): driver diagnostic, coding bins only (Gab: "which axis is the sponge in the coding bins?").
+  Question: which axis separates driver bins from the other coding bins? The driver list is used ONLY here, as a
+  diagnostic, never in the PCA. Driver bins = bins overlapping a cohort IntOGen gene (dist.to.closest.OG == 0 or
+  dist.to.closest.TSG == 0, same rule as pilot_driver_window_attribution.py); groups OG, TSG, any (OG or TSG).
+  Statistic per axis (PC1-PC5 + gene-presence references): AUC = P(score of a driver bin > score of a non-driver
+  coding bin); 0.5 = no separation, > 0.5 = drivers higher on the axis (PCs oriented as above: + = gene-dense).
+  Null: circular shift of the driver labels along the genome-ordered coding bins (N_SHIFTS shifts, at least 5% of the
+  bins away), which keeps the clustering of driver bins (one gene spans several adjacent bins); p two-sided on |AUC - 0.5|.
+  Extra outputs: driver_auc_coding.tsv (group, axis, n_driver_bins, auc, p_shift), scores_coding.tsv (binID, PC1-PC5,
+  driver flags) for later checks.
 Usage: python pca_gene_axis.py <BRCA|LUAD>
 """
 import sys, os
@@ -43,6 +54,8 @@ DATASETS = {
 MIN_CDS_BP = 500
 N_PCS = 5
 HALF_WINDOW_BINS = 25            # +- 25 bins of 20 kb = ~1 Mb window for the regional gene density
+N_SHIFTS = 1000                  # NOTE (30/11/2026): circular shifts for the driver-AUC null
+SEED = 1
 
 if len(sys.argv) != 2 or sys.argv[1] not in DATASETS:
     sys.exit(f"Usage: python pca_gene_axis.py <{'|'.join(DATASETS)}>")
@@ -103,6 +116,25 @@ def spearman(a, b):
     return a[ok].rank().corr(b[ok].rank())
 
 
+def auc_with_shift_null(score, is_driver, rng):
+    """NOTE (30/11/2026). AUC of driver vs non-driver bins (Mann-Whitney on ranks) and two-sided circular-shift p.
+    Bins must be in genome order: the shift moves the labels along the genome, keeping their clustering."""
+    ranks = pd.Series(score).rank().to_numpy()
+    n = len(ranks)
+    n1 = int(is_driver.sum())
+    n0 = n - n1
+
+    def auc(labels):
+        return (ranks[labels].mean() - (n1 + 1) / 2) / n0
+
+    observed = auc(is_driver)
+    min_shift = max(1, n // 20)
+    shifts = rng.integers(min_shift, n - min_shift, N_SHIFTS)
+    null = np.array([auc(np.roll(is_driver, k)) for k in shifts])
+    p = (1 + np.sum(np.abs(null - 0.5) >= abs(observed - 0.5))) / (1 + N_SHIFTS)
+    return observed, p
+
+
 def rank_pca(X):
     """Standardised ranks -> SVD. Returns scores (n x N_PCS), loadings (features x N_PCS), variance shares."""
     R = X.rank(method="average")
@@ -119,6 +151,14 @@ def rank_pca(X):
 
 
 var_rows, corr_rows, load_tabs = [], [], []
+auc_rows = []                    # NOTE (30/11/2026): driver diagnostic
+rng = np.random.default_rng(SEED)
+for col in ("dist.to.closest.OG", "dist.to.closest.TSG"):
+    if col not in D.columns:
+        sys.exit(f"ERROR: column {col} missing from the dataset (needed to flag driver bins)")
+DRIVER_FLAGS = pd.DataFrame({"OG": (D["dist.to.closest.OG"] == 0).to_numpy(),
+                             "TSG": (D["dist.to.closest.TSG"] == 0).to_numpy()})
+DRIVER_FLAGS["any"] = DRIVER_FLAGS.OG | DRIVER_FLAGS.TSG
 BIN_SETS = {"all": np.ones(len(D), bool),
             "coding": (D["cds_bp"].fillna(0) >= MIN_CDS_BP).to_numpy()}
 for set_name, keep in BIN_SETS.items():
@@ -153,7 +193,36 @@ for set_name, keep in BIN_SETS.items():
         print(f"  top loadings {pc}: " + ", ".join(f"{f} {v:+.2f}" for f, v in top.items()))
     load_tabs.append(loadings.reset_index().rename(columns={"index": "feature"}).assign(bin_set=set_name))
 
+    # NOTE (30/11/2026): driver diagnostic on the coding bins (rows are in genome order: D was sorted by chr, idx)
+    if set_name == "coding":
+        flags = DRIVER_FLAGS.loc[keep].reset_index(drop=True)
+        axes = {f"PC{i + 1}": scores[:, i] for i in range(N_PCS)}
+        axes.update({r: ref[r].to_numpy(float) for r in ref.columns if ref[r].nunique() > 1})
+        print(f"  driver bins among coding bins: OG {int(flags.OG.sum())}, TSG {int(flags.TSG.sum())}, "
+              f"any {int(flags['any'].sum())} (of {len(flags)})")
+        print(f"  AUC driver vs other coding bins (p: {N_SHIFTS} circular shifts of the labels):")
+        for group in ("any", "OG", "TSG"):
+            is_driver = flags[group].to_numpy()
+            if is_driver.sum() < 10:
+                print(f"    {group}: only {int(is_driver.sum())} driver bins, skipped")
+                continue
+            line = []
+            for axis_name, values in axes.items():
+                v = pd.Series(values)
+                v = v.fillna(v.median()).to_numpy()   # only the references can have NA here (none expected)
+                auc_value, p_value = auc_with_shift_null(v, is_driver, rng)
+                auc_rows.append(dict(group=group, axis=axis_name, n_driver_bins=int(is_driver.sum()),
+                                     auc=auc_value, p_shift=p_value))
+                line.append(f"{axis_name} {auc_value:.2f} (p {p_value:.3f})")
+            print(f"    {group}: " + ", ".join(line))
+        scores_out = pd.DataFrame(scores, columns=[f"PC{i + 1}" for i in range(N_PCS)])
+        scores_out.insert(0, "binID", D.loc[keep, "binID"].to_numpy())
+        scores_out = pd.concat([scores_out, flags.add_prefix("driver_")], axis=1)
+        scores_out.to_csv(f"{out_dir}/scores_coding.tsv", sep="\t", index=False)
+
 pd.DataFrame(var_rows).to_csv(f"{out_dir}/variance_explained.tsv", sep="\t", index=False)
 pd.DataFrame(corr_rows).to_csv(f"{out_dir}/pc_vs_gene_presence.tsv", sep="\t", index=False)
 pd.concat(load_tabs).to_csv(f"{out_dir}/loadings.tsv", sep="\t", index=False)
-print(f"\nwritten {out_dir}/variance_explained.tsv, pc_vs_gene_presence.tsv, loadings.tsv")
+pd.DataFrame(auc_rows).to_csv(f"{out_dir}/driver_auc_coding.tsv", sep="\t", index=False)   # NOTE (30/11/2026)
+print(f"\nwritten {out_dir}/variance_explained.tsv, pc_vs_gene_presence.tsv, loadings.tsv, "
+      f"driver_auc_coding.tsv, scores_coding.tsv")
