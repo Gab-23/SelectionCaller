@@ -79,6 +79,18 @@ NOTE (30/11/2026, Gab: speed): two more options, defaults unchanged (outputs byt
   --rng_per_contrast  each contrast gets its own random generator, seeded with (random_seed, fixed code of the contrast),
                       so a run with --contrasts mut_trunc alone gives the same shadows / nulls / results as the combined
                       run (tested). Off by default: one generator shared in order by the contrasts (earlier runs).
+NOTE (01/12/2026, Gab): --cv loco = leave one chromosome out (one fold per chromosome, same folds for both models and
+  for the null reruns), instead of the interleaved blocks. Reason: at 20 kb the interleaved CV used 100-bin blocks with
+  a 2-bin buffer (--max_buffer_bins default, meant for 1 Mb), so the model trained right next to every held-out block;
+  the strongest shadows were shifted positional predictors (dist_to_telomere / centromere, eigen_2), more important than
+  the real ones, i.e. position encoders recalling the regional rate. Default (interleaved) unchanged.
+NOTE (01/12/2026, Gab: speed): the null reruns can be split across jobs (nodes); results identical to one job.
+  --null_range START END   PARTS: draws all n_null simulated datasets (same random stream), fits only reruns
+                           START..END-1, writes null_part_<contrast>_<START>_<END>.tsv (+ .settings.tsv); no observed
+                           fit, no labels.
+  --null_parts_dir DIR     MERGE: observed fit as usual, null reruns read from DIR (must cover 0..n_null-1 once, with
+                           the same settings, else it stops) -> the usual outputs.
+  Same arguments in every part and in the merge (apart from these two, --out_dir, --n_jobs, --null_workers).
 Usage (cluster, pilot env, from the root of the repository)
   python pilot_interaction_identity.py --dataset data/feature_matrix/<1 Mb dataset> --gene_na_to_zero \
       --labels config/predictor_identity_labels.tsv --block_bins 2 --max_buffer_bins 2 --out_dir <dir>
@@ -103,6 +115,8 @@ p.add_argument("--contrasts", nargs="+", default=["mut_mis", "mut_trunc"], help=
 p.add_argument("--gene_na_to_zero", action="store_true", help="as in pilot_predictor_identity.py")
 p.add_argument("--min_exonic_bp", type=float, default=500)
 p.add_argument("--n_splits", type=int, default=5)
+p.add_argument("--cv", choices=["interleaved", "loco"], default="interleaved",
+               help="NOTE (01/12/2026): interleaved blocks with buffer (default, as before) or leave one chromosome out")
 p.add_argument("--block_bins", type=int, default=2, help="2 at 1 Mb, 100 at 20 kb (as the identity runs)")
 p.add_argument("--max_buffer_bins", type=int, default=2)
 p.add_argument("--n_trees", type=int, default=300)
@@ -117,6 +131,12 @@ p.add_argument("--null_workers", type=int, default=1,
                help="NOTE (30/11/2026): null reruns fitted in parallel threads (results independent of this value)")
 p.add_argument("--rng_per_contrast", action="store_true",
                help="NOTE (30/11/2026): one generator per contrast, so contrasts can run as separate jobs")
+p.add_argument("--null_range", type=int, nargs=2, default=None, metavar=("START", "END"),
+               help="NOTE (01/12/2026): PARTS mode: fit only the null reruns START..END-1 (0-based) and write "
+                    "null_part_<contrast>_<START>_<END>.tsv in --out_dir; no observed fit, no labels")
+p.add_argument("--null_parts_dir", default=None,
+               help="NOTE (01/12/2026): MERGE mode: observed fit as usual, null reruns read from the null_part_* files "
+                    "of this directory instead of being fitted (they must cover 0..n_null-1 exactly once)")
 p.add_argument("--out_dir", default="chained_identity")
 p.add_argument("--exposure_file", default=None,
                help="NOTE (30/11/2026): bin_weighted_sites.tsv (context_weighted_sites.py); wsites_* replace sites_* as exposure")
@@ -128,6 +148,17 @@ if 1 / (1 + a.n_null) >= a.alpha:
              f"{a.alpha}: no feature could ever be called S; use n_null >= {int(np.ceil(1 / a.alpha))}")
 null_seeds = a.null_seeds if a.null_seeds is not None else a.seeds   # NOTE (30/11/2026)
 os.makedirs(a.out_dir, exist_ok=True)
+# NOTE (01/12/2026): parts / merge modes (null reruns split across jobs). Settings that change the null reruns are
+# written in every part and checked at the merge, so parts of different runs can never be mixed.
+if a.null_range is not None and a.null_parts_dir is not None:
+    sys.exit("ERROR: --null_range (parts mode) and --null_parts_dir (merge mode) cannot be used together")
+if a.null_range is not None and not (0 <= a.null_range[0] < a.null_range[1] <= a.n_null):
+    sys.exit(f"ERROR: --null_range {a.null_range} must satisfy 0 <= START < END <= --n_null ({a.n_null})")
+PART_SETTINGS = dict(dataset=os.path.basename(a.dataset), exposure_file=os.path.basename(a.exposure_file or ""),
+                     cv=a.cv, n_splits=a.n_splits, block_bins=a.block_bins, max_buffer_bins=a.max_buffer_bins,
+                     n_trees=a.n_trees, seeds=" ".join(map(str, a.seeds)), null_seeds=" ".join(map(str, null_seeds)),
+                     n_null=a.n_null, random_seed=a.random_seed, rng_per_contrast=a.rng_per_contrast,
+                     gene_na_to_zero=a.gene_na_to_zero, min_exonic_bp=a.min_exonic_bp, driver_check=a.driver_check)
 t0 = time.time()
 def log(msg): print(f"[{time.time() - t0:.0f}s] {msg}", flush=True)
 
@@ -192,6 +223,54 @@ if a.labels:
 def deviance_poisson(y, mu):
     mu = np.clip(mu, 1e-12, None)
     return 2 * np.sum(np.where(y > 0, y * np.log(np.where(y > 0, y, 1) / mu), 0.0) - (y - mu))
+
+
+def write_null_part(out_dir, contrast, null_range, summaries, names):
+    """NOTE (01/12/2026): parts mode. One long table per (contrast, slice): null_rep, kind ('imp' = selection importance
+    of feature `key`; 'auc_<score>' = null driver AUC of group `key`), value; plus the run settings in a side file."""
+    rows = []
+    for r in sorted(summaries):
+        imp, auc = summaries[r]
+        rows += [dict(null_rep=r, kind="imp", key=name, value=imp[j]) for j, name in enumerate(names)]
+        for score, per_group in auc.items():
+            rows += [dict(null_rep=r, kind=f"auc_{score}", key=g, value=v) for g, v in per_group.items()]
+    stem = f"{out_dir}/null_part_{contrast}_{null_range[0]}_{null_range[1]}"
+    pd.DataFrame(rows).to_csv(f"{stem}.tsv", sep="\t", index=False)
+    pd.DataFrame([dict(contrast=contrast, start=null_range[0], end=null_range[1], **PART_SETTINGS)]).to_csv(
+        f"{stem}.settings.tsv", sep="\t", index=False)
+    log(f"  written {stem}.tsv (null reruns {null_range[0]}..{null_range[1] - 1}) and its .settings.tsv")
+
+
+def read_null_parts(parts_dir, contrast, names):
+    """NOTE (01/12/2026): merge mode. Reads every null_part_<contrast>_*.tsv of parts_dir; fails if the settings differ
+    from this run, if a rerun is missing or duplicated, or if the feature names differ. Floats are read back exactly
+    (round_trip), so the merged run equals a single-job run."""
+    import glob
+    files = sorted(glob.glob(f"{parts_dir}/null_part_{contrast}_*_*.settings.tsv"))
+    if not files:
+        sys.exit(f"ERROR: no null_part_{contrast}_*.settings.tsv in {parts_dir}: run the parts first (--null_range)")
+    covered = []
+    summaries = {}
+    for f in files:
+        S = pd.read_csv(f, sep="\t", dtype=str, keep_default_na=False).iloc[0]
+        for key, val in PART_SETTINGS.items():
+            if str(S[key]) != str(val):
+                sys.exit(f"ERROR: {f}: setting {key} = {S[key]!r} but this merge run has {val!r}: parts of a different "
+                         f"run; rerun the parts with the same arguments")
+        P = pd.read_csv(f.replace(".settings.tsv", ".tsv"), sep="\t", float_precision="round_trip")
+        covered += list(range(int(S["start"]), int(S["end"])))
+        for r, G in P.groupby("null_rep"):
+            I = G[G["kind"] == "imp"].set_index("key")["value"]
+            if list(I.index) != list(names):
+                sys.exit(f"ERROR: {f}: feature names of rerun {r} differ from this run (different dataset / options?)")
+            auc = {kind[4:]: dict(zip(H["key"], H["value"])) for kind, H in G[G["kind"] != "imp"].groupby("kind")}
+            summaries[int(r)] = (I.to_numpy(float), auc)
+    expected = list(range(PART_SETTINGS["n_null"]))
+    if sorted(covered) != expected or sorted(summaries) != expected:
+        missing = sorted(set(expected) - set(covered)); dup = len(covered) - len(set(covered))
+        sys.exit(f"ERROR: parts in {parts_dir} for {contrast} do not cover 0..{PART_SETTINGS['n_null'] - 1} exactly once "
+                 f"(missing {missing[:10]}{'...' if len(missing) > 10 else ''}, {dup} duplicated)")
+    return summaries
 
 
 def corr_len(y, max_lag=3000):
@@ -266,8 +345,16 @@ for contrast in a.contrasts:
     rate = y_con_obs / s_con
     ell = int(np.median([corr_len(rate[chroms == c]) for c in np.unique(chroms)]))
     buffer = min(ell, a.max_buffer_bins)
-    folds = list(INTERLEAVED_KFOLD_IDXS(d["binID"].to_numpy(), a.n_splits, a.block_bins, buffer,
-                                        MIN_TRAIN_FRACTION=0.05).values())
+    if a.cv == "loco":
+        # NOTE (01/12/2026, Gab): leave one chromosome out. With interleaved 100-bin blocks and the 2-bin buffer
+        # (--max_buffer_bins default, meant for 1 Mb bins) the model trained next to every held-out block, so smooth
+        # positional predictors (and their shifted shadows: dist_to_telomere / centromere, eigenvectors) could recall
+        # the regional rate. A held-out chromosome has no neighbours in training: no buffer needed.
+        folds = [(np.where(chroms != c)[0], np.where(chroms == c)[0]) for c in np.unique(chroms)]
+        buffer = "none (whole chromosome)"
+    else:
+        folds = list(INTERLEAVED_KFOLD_IDXS(d["binID"].to_numpy(), a.n_splits, a.block_bins, buffer,
+                                            MIN_TRAIN_FRACTION=0.05).values())
     tested = np.zeros(n_bins, bool)
     for tr, te in folds:
         tested[te] = True
@@ -318,7 +405,9 @@ for contrast in a.contrasts:
     # observed data, every seed
     imp_bg_s, imp_sel_s, shap_sum = [], [], np.zeros((n_bins, k))
     log_mult_sum, bg_lograte_sum = np.zeros(n_bins), np.zeros(n_bins)   # NOTE (30/11/2026)
-    for seed in a.seeds:
+    # NOTE (01/12/2026): parts mode skips the observed fit (it uses no random draws, so the shadows and the simulated
+    # counts are the same as in a full run)
+    for seed in (a.seeds if a.null_range is None else []):
         imp_bg, imp_sel, shap_sel, log_mult, bg_lograte, fit = chained(y_syn_obs, y_con_obs, seed, want_fit=True)
         imp_bg_s.append(imp_bg); imp_sel_s.append(imp_sel); shap_sum += shap_sel
         log_mult_sum += log_mult; bg_lograte_sum += bg_lograte
@@ -326,9 +415,10 @@ for contrast in a.contrasts:
         log(f"  seed {seed}: deviance explained: background on synonymous {fit['dev_expl_bg_on_syn']:.4f}, background "
             f"offset on {contrast} {fit['dev_expl_bg_offset_on_contrast']:.4f}, selection model on top "
             f"{fit['dev_expl_sel_on_top']:.4f}")
-    imp_bg_s, imp_sel_s = np.array(imp_bg_s), np.array(imp_sel_s)
-    imp_bg, imp_sel = imp_bg_s.mean(axis=0), imp_sel_s.mean(axis=0)
-    shap_mean = shap_sum / len(a.seeds)
+    if a.null_range is None:
+        imp_bg_s, imp_sel_s = np.array(imp_bg_s), np.array(imp_sel_s)
+        imp_bg, imp_sel = imp_bg_s.mean(axis=0), imp_sel_s.mean(axis=0)
+        shap_mean = shap_sum / len(a.seeds)
 
     # null of the selection model: parametric bootstrap from a background model fitted on ALL synonymous counts
     syn_mean_all = np.log(y_syn_obs.sum() / s_syn.sum())
@@ -350,6 +440,8 @@ for contrast in a.contrasts:
     imp_sel_null, null_auc = [], {"selection_multiplier": [], "background_lograte": []}
     # NOTE (30/11/2026): simulated counts drawn first, in the order of the old sequential loop (syn then contrast per
     # rerun), then the reruns are fitted in parallel threads (--null_workers); the results do not depend on the workers
+    # NOTE (01/12/2026): ALL n_null reruns are drawn in every mode (parts included), so the random stream and therefore
+    # every simulated dataset is the same whichever subset a job fits.
     sims = []
     for r in range(a.n_null):
         y_syn_sim = rng.poisson(mu_syn_null).astype(float)
@@ -361,22 +453,44 @@ for contrast in a.contrasts:
         y_syn_sim, y_con_sim = sims[r]
         return [chained(y_syn_sim, y_con_sim, seed, nthread=threads_per_worker) for seed in null_seeds]
 
-    if a.null_workers > 1:
-        log(f"  {a.n_null} null reruns on {a.null_workers} threads x {threads_per_worker} XGBoost threads")
-        all_runs = Parallel(n_jobs=a.null_workers, backend="threading")(delayed(one_null)(r) for r in range(a.n_null))
+    def summarise(runs):
+        """NOTE (01/12/2026): what the rest of the script keeps of one null rerun: the selection importances and the
+        null driver AUCs (moved here unchanged from the loop below, so parts can save exactly these numbers)."""
+        imp = np.mean([run[1] for run in runs], axis=0)
+        auc = {}
+        if a.driver_check:
+            auc["selection_multiplier"] = {g: roc_auc_score(f.astype(int), np.mean([run[3] for run in runs], axis=0))
+                                           for g, f in flags.items() if f.sum() >= 10}
+            auc["background_lograte"] = {g: roc_auc_score(f.astype(int), np.mean([run[4] for run in runs], axis=0))
+                                         for g, f in flags.items() if f.sum() >= 10}
+        return imp, auc
+
+    if a.null_parts_dir is not None:
+        # NOTE (01/12/2026): MERGE mode: read the parts instead of fitting
+        summaries = read_null_parts(a.null_parts_dir, contrast, names)
+        log(f"  {a.n_null} null reruns read from {a.null_parts_dir} (parts)")
     else:
-        all_runs = None    # sequential, as before (fitted inside the loop below)
+        todo = range(a.n_null) if a.null_range is None else range(a.null_range[0], a.null_range[1])
+        if a.null_workers > 1:
+            log(f"  {len(todo)} null reruns ({todo.start}..{todo.stop - 1}) on {a.null_workers} threads x "
+                f"{threads_per_worker} XGBoost threads")
+            all_runs = Parallel(n_jobs=a.null_workers, backend="threading")(delayed(one_null)(r) for r in todo)
+            summaries = {r: summarise(runs) for r, runs in zip(todo, all_runs)}
+            del all_runs   # NOTE (01/12/2026): the per-bin SHAP of every rerun is no longer needed (memory)
+        else:
+            summaries = {}
+            for r in todo:   # sequential, as before
+                summaries[r] = summarise(one_null(r))
+    if a.null_range is not None:
+        # NOTE (01/12/2026): PARTS mode: write this slice of the null and go to the next contrast
+        write_null_part(a.out_dir, contrast, a.null_range, summaries, names)
+        continue
     for r in range(a.n_null):
-        runs = all_runs[r] if all_runs is not None else one_null(r)   # NOTE (30/11/2026): --null_seeds
-        imp_sel_r = np.mean([run[1] for run in runs], axis=0)
+        imp_sel_r, auc_r = summaries[r]
         imp_sel_null.append(imp_sel_r)
         if a.driver_check:   # NOTE (30/11/2026): AUC (group any) of the scores when no selection exists
-            null_auc["selection_multiplier"].append(
-                {g: roc_auc_score(f.astype(int), np.mean([run[3] for run in runs], axis=0))
-                 for g, f in flags.items() if f.sum() >= 10})
-            null_auc["background_lograte"].append(
-                {g: roc_auc_score(f.astype(int), np.mean([run[4] for run in runs], axis=0))
-                 for g, f in flags.items() if f.sum() >= 10})
+            null_auc["selection_multiplier"].append(auc_r["selection_multiplier"])
+            null_auc["background_lograte"].append(auc_r["background_lograte"])
         for j, name in enumerate(names):
             null_rows.append(dict(contrast=contrast, feature=name, null_rep=r, imp_sel=imp_sel_r[j]))
         log(f"  null {r + 1}/{a.n_null} done")
@@ -454,6 +568,10 @@ for contrast in a.contrasts:
         T.to_csv(f"{a.out_dir}/label_vs_prior_{contrast}.tsv", sep="\t")
         log(f"  {contrast}: new label (columns) vs prior label (rows):\n{T.to_string()}")
 
+if a.null_range is not None:   # NOTE (01/12/2026): parts mode writes only its null slices
+    log(f"parts mode: null reruns {a.null_range[0]}..{a.null_range[1] - 1} written in {a.out_dir}; run the merge "
+        f"(--null_parts_dir {a.out_dir}) once every slice is done")
+    sys.exit(0)
 pd.DataFrame(result_rows).to_csv(f"{a.out_dir}/chained_identity.tsv", sep="\t", index=False)
 pd.DataFrame(null_rows).to_csv(f"{a.out_dir}/chained_null.tsv", sep="\t", index=False)
 pd.DataFrame(fit_rows).to_csv(f"{a.out_dir}/model_fit.tsv", sep="\t", index=False)
