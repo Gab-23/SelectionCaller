@@ -91,6 +91,23 @@ NOTE (01/12/2026, Gab: speed): the null reruns can be split across jobs (nodes);
   --null_parts_dir DIR     MERGE: observed fit as usual, null reruns read from DIR (must cover 0..n_null-1 once, with
                            the same settings, else it stops) -> the usual outputs.
   Same arguments in every part and in the merge (apart from these two, --out_dir, --n_jobs, --null_workers).
+NOTE (01/12/2026, Gab: the max of all shadows is too strict, the strongest shadows are shifted positional predictors;
+  use the shadow strategy of pilot_omics_background.py --shadow_mode per_feature, single predictors, both models).
+  --shadow_mode max          (default, as before) one shifted copy per feature; a feature is important in a model if
+                             its importance (mean over folds and seeds) is above the MAXIMUM over ALL shadows.
+  --shadow_mode per_feature  --n_shadows shifted copies of EVERY feature (SHADOW<c>__<feature>, each copy its own
+                             random shift per chromosome, offset 10-90% as before), all in the same model. In each CV
+                             fold (a chromosome with --cv loco) the feature beats its shadows if its held-out importance
+                             (mean over --seeds) is above the maximum of its OWN copies in that fold; it is important in
+                             the model if it wins in at least --used_frac_folds of the folds (pilot: >= 0.5). Same rule
+                             in the background model (bg_sig) and in the selection model (first condition of sel_sig,
+                             the bootstrap p condition unchanged). Columns thr_bg / thr_sel become per feature (maximum
+                             of its own copies, mean over folds: descriptive only, the call is the vote); new columns
+                             frac_folds_bg / frac_folds_sel. Shadow rows never pass. No p and no correction for the
+                             background call (as before). The null reruns contain the same shadow copies (same model
+                             as the observed one), so their cost grows with the number of columns.
+  Memory (both modes, results unchanged): each null rerun is summarised as soon as it is fitted (its per-bin SHAP is
+  dropped at once instead of after the whole slice).
 Usage (cluster, pilot env, from the root of the repository)
   python pilot_interaction_identity.py --dataset data/feature_matrix/<1 Mb dataset> --gene_na_to_zero \
       --labels config/predictor_identity_labels.tsv --block_bins 2 --max_buffer_bins 2 --out_dir <dir>
@@ -142,7 +159,15 @@ p.add_argument("--exposure_file", default=None,
                help="NOTE (30/11/2026): bin_weighted_sites.tsv (context_weighted_sites.py); wsites_* replace sites_* as exposure")
 p.add_argument("--driver_check", action="store_true",
                help="NOTE (30/11/2026): AUC/AP of the out-of-fold selection multiplier on cohort OG/TSG bins (diagnostic only)")
+p.add_argument("--shadow_mode", choices=["max", "per_feature"], default="max",
+               help="NOTE (01/12/2026): max = one shadow per feature, threshold = max of all shadows (as before); "
+                    "per_feature = --n_shadows copies of each feature, vote over folds against its own copies")
+p.add_argument("--n_shadows", type=int, default=10, help="NOTE (01/12/2026): copies per feature with per_feature")
+p.add_argument("--used_frac_folds", type=float, default=0.5,
+               help="NOTE (01/12/2026): per_feature: fraction of folds the feature must win (pilot --used_frac_chroms)")
 a = p.parse_args()
+if a.shadow_mode == "per_feature" and a.n_shadows < 1:
+    sys.exit(f"ERROR: --n_shadows {a.n_shadows}: at least 1 copy per feature is needed")
 if 1 / (1 + a.n_null) >= a.alpha:
     sys.exit(f"--n_null {a.n_null}: the smallest possible p_sel is 1/(1+n_null) = {1 / (1 + a.n_null):.3f} >= --alpha "
              f"{a.alpha}: no feature could ever be called S; use n_null >= {int(np.ceil(1 / a.alpha))}")
@@ -158,7 +183,8 @@ PART_SETTINGS = dict(dataset=os.path.basename(a.dataset), exposure_file=os.path.
                      cv=a.cv, n_splits=a.n_splits, block_bins=a.block_bins, max_buffer_bins=a.max_buffer_bins,
                      n_trees=a.n_trees, seeds=" ".join(map(str, a.seeds)), null_seeds=" ".join(map(str, null_seeds)),
                      n_null=a.n_null, random_seed=a.random_seed, rng_per_contrast=a.rng_per_contrast,
-                     gene_na_to_zero=a.gene_na_to_zero, min_exonic_bp=a.min_exonic_bp, driver_check=a.driver_check)
+                     gene_na_to_zero=a.gene_na_to_zero, min_exonic_bp=a.min_exonic_bp, driver_check=a.driver_check,
+                     shadow_mode=a.shadow_mode, n_shadows=a.n_shadows)   # NOTE (01/12/2026): shadows change the nulls
 t0 = time.time()
 def log(msg): print(f"[{time.time() - t0:.0f}s] {msg}", flush=True)
 
@@ -328,17 +354,25 @@ for contrast in a.contrasts:
     chroms = d["chr"].to_numpy()
 
     # shadow features: one per feature, circularly shifted within each chromosome
+    # NOTE (01/12/2026): with --shadow_mode per_feature, --n_shadows copies of every feature (copy by copy, each with
+    # its own shifts), named SHADOW<c>__<feature> as in pilot_omics_background.py
     shadow_names, shadow_cols = [], []
-    for src in FEATS:
-        x = d[src].to_numpy(float).copy()
-        for c in np.unique(chroms):
-            m = np.where(chroms == c)[0]; n = len(m)
-            x[m] = np.roll(x[m], int(rng.integers(int(.1 * n), max(int(.1 * n) + 1, int(.9 * n)))))
-        shadow_names.append(f"shadow_{src}"); shadow_cols.append(x)
+    copies = [None] if a.shadow_mode == "max" else range(a.n_shadows)
+    for copy in copies:
+        for src in FEATS:
+            x = d[src].to_numpy(float).copy()
+            for c in np.unique(chroms):
+                m = np.where(chroms == c)[0]; n = len(m)
+                x[m] = np.roll(x[m], int(rng.integers(int(.1 * n), max(int(.1 * n) + 1, int(.9 * n)))))
+            shadow_names.append(f"shadow_{src}" if copy is None else f"SHADOW{copy}__{src}")
+            shadow_cols.append(x)
     X = np.column_stack([d[FEATS].to_numpy(float)] + shadow_cols)
     names = FEATS + shadow_names
-    is_shadow = np.array([n.startswith("shadow_") for n in names])
+    is_shadow = np.array([n.startswith(("shadow_", "SHADOW")) for n in names])
     k = len(names)
+    # column indices of the own copies of each real feature (per_feature mode)
+    own_copies = {j: [names.index(f"SHADOW{c}__{f}") for c in copies] for j, f in enumerate(FEATS)} \
+        if a.shadow_mode == "per_feature" else None
 
     y_syn_obs = d[syn_count].to_numpy(float); s_syn = d[syn_sites].to_numpy(float)
     y_con_obs = d[con_count].to_numpy(float); s_con = d[con_sites].to_numpy(float)
@@ -361,6 +395,10 @@ for contrast in a.contrasts:
     if not tested.all():
         sys.exit(f"{contrast}: {int((~tested).sum())} bins are in no test fold: the importances would be wrong")
     log(f"  buffer {buffer} bins, {len(folds)} folds, {len(FEATS)} features + {len(shadow_names)} shadows, seeds {a.seeds}")
+    if a.shadow_mode == "per_feature":   # NOTE (01/12/2026)
+        n_win = int(np.ceil(a.used_frac_folds * len(folds)))
+        log(f"  shadows per feature: {a.n_shadows} own copies; important = beats the max of its own copies in >= "
+            f"{a.used_frac_folds} of the {len(folds)} folds (>= {n_win} folds)")
 
     def chained(y_syn, y_con, seed, want_fit=False, nthread=None):
         """Both models, out of fold. Returns imp_bg, imp_sel (mean |SHAP| over held-out bins), the held-out SHAP of the
@@ -368,25 +406,31 @@ for contrast in a.contrasts:
         # 1. background model on synonymous counts; out-of-fold log-rate per site (without the offset) for every bin
         imp_bg, bg_lograte = np.zeros(k), np.full(n_bins, np.nan)
         pred_syn = np.full(n_bins, np.nan)
-        for tr, te in folds:
+        # NOTE (01/12/2026): importance of each fold separately (mean |SHAP| over its held-out bins), for the
+        # per_feature shadow vote; returned only with want_fit (observed data), the null reruns do not need it
+        imp_bg_fold, imp_sel_fold = np.zeros((len(folds), k)), np.zeros((len(folds), k))
+        for i_fold, (tr, te) in enumerate(folds):
             syn_mean = np.log(max(y_syn[tr].sum(), 1e-12) / s_syn[tr].sum())
             booster = fit_poisson(X[tr], y_syn[tr], np.log(s_syn[tr]) + syn_mean, seed, nthread)
             # margin = syn_mean only (no sites): the prediction is the log rate per site of the held-out bins
             dte = xgb.DMatrix(X[te], base_margin=np.full(len(te), syn_mean))
             bg_lograte[te] = booster.predict(dte, output_margin=True)
-            imp_bg += np.abs(booster.predict(dte, pred_contribs=True)[:, :k]).sum(axis=0)
+            abs_phi = np.abs(booster.predict(dte, pred_contribs=True)[:, :k])
+            imp_bg += abs_phi.sum(axis=0)
+            imp_bg_fold[i_fold] = abs_phi.mean(axis=0)
             pred_syn[te] = s_syn[te] * np.exp(bg_lograte[te])
         # 2. selection model on the contrast class, offset = log(sites) + background log-rate (+ class scale)
         imp_sel, shap_sel = np.zeros(k), np.zeros((n_bins, k))
         pred_con, pred_off = np.full(n_bins, np.nan), np.full(n_bins, np.nan)
         expected = s_con * np.exp(bg_lograte)
-        for tr, te in folds:
+        for i_fold, (tr, te) in enumerate(folds):
             scale = np.log(max(y_con[tr].sum(), 1e-12) / expected[tr].sum())      # class mean on top of the background
             offset = np.log(expected) + scale
             booster = fit_poisson(X[tr], y_con[tr], offset[tr], seed, nthread)
             dte = xgb.DMatrix(X[te], base_margin=offset[te])
             phi = booster.predict(dte, pred_contribs=True)[:, :k]
             imp_sel += np.abs(phi).sum(axis=0)
+            imp_sel_fold[i_fold] = np.abs(phi).mean(axis=0)   # NOTE (01/12/2026)
             shap_sel[te] = phi
             pred_con[te] = booster.predict(dte)
             pred_off[te] = np.exp(offset[te])
@@ -399,17 +443,20 @@ for contrast in a.contrasts:
             fit = dict(dev_expl_bg_on_syn=1 - deviance_poisson(y_syn, pred_syn) / deviance_poisson(y_syn, const_syn),
                        dev_expl_bg_offset_on_contrast=1 - deviance_poisson(y_con, pred_off) / deviance_poisson(y_con, const_con),
                        dev_expl_sel_on_top=1 - deviance_poisson(y_con, pred_con) / deviance_poisson(y_con, pred_off))
-            out = out + (fit,)
+            out = out + (fit, imp_bg_fold, imp_sel_fold)   # NOTE (01/12/2026): per-fold importances
         return out
 
     # observed data, every seed
     imp_bg_s, imp_sel_s, shap_sum = [], [], np.zeros((n_bins, k))
+    imp_bg_fold_s, imp_sel_fold_s = [], []   # NOTE (01/12/2026): per-fold importances, per seed
     log_mult_sum, bg_lograte_sum = np.zeros(n_bins), np.zeros(n_bins)   # NOTE (30/11/2026)
     # NOTE (01/12/2026): parts mode skips the observed fit (it uses no random draws, so the shadows and the simulated
     # counts are the same as in a full run)
     for seed in (a.seeds if a.null_range is None else []):
-        imp_bg, imp_sel, shap_sel, log_mult, bg_lograte, fit = chained(y_syn_obs, y_con_obs, seed, want_fit=True)
+        imp_bg, imp_sel, shap_sel, log_mult, bg_lograte, fit, imp_bg_fold, imp_sel_fold = chained(
+            y_syn_obs, y_con_obs, seed, want_fit=True)
         imp_bg_s.append(imp_bg); imp_sel_s.append(imp_sel); shap_sum += shap_sel
+        imp_bg_fold_s.append(imp_bg_fold); imp_sel_fold_s.append(imp_sel_fold)
         log_mult_sum += log_mult; bg_lograte_sum += bg_lograte
         fit_rows.append(dict(contrast=contrast, seed=seed, n_bins=n_bins, **fit))
         log(f"  seed {seed}: deviance explained: background on synonymous {fit['dev_expl_bg_on_syn']:.4f}, background "
@@ -474,9 +521,11 @@ for contrast in a.contrasts:
         if a.null_workers > 1:
             log(f"  {len(todo)} null reruns ({todo.start}..{todo.stop - 1}) on {a.null_workers} threads x "
                 f"{threads_per_worker} XGBoost threads")
-            all_runs = Parallel(n_jobs=a.null_workers, backend="threading")(delayed(one_null)(r) for r in todo)
-            summaries = {r: summarise(runs) for r, runs in zip(todo, all_runs)}
-            del all_runs   # NOTE (01/12/2026): the per-bin SHAP of every rerun is no longer needed (memory)
+            # NOTE (01/12/2026): each rerun is summarised inside its worker, so its per-bin SHAP (n_bins x columns, large
+            # with per_feature shadows) is freed at once instead of being kept for the whole slice; same numbers
+            all_sums = Parallel(n_jobs=a.null_workers, backend="threading")(
+                delayed(lambda r: summarise(one_null(r)))(r) for r in todo)
+            summaries = dict(zip(todo, all_sums))
         else:
             summaries = {}
             for r in todo:   # sequential, as before
@@ -516,6 +565,21 @@ for contrast in a.contrasts:
     # thresholds and labels
     thr_bg = imp_bg[is_shadow].max()
     thr_sel = imp_sel[is_shadow].max()
+    # NOTE (01/12/2026): shadow condition of each model as a vector (bg_pass, sel_pass). max mode: above the max of all
+    # shadows (as before). per_feature mode: vote over folds against the feature's own copies (see header).
+    bg_pass, sel_pass = imp_bg > thr_bg, imp_sel > thr_sel
+    if a.shadow_mode == "per_feature":
+        fold_bg = np.mean(imp_bg_fold_s, axis=0)     # folds x columns, mean over seeds
+        fold_sel = np.mean(imp_sel_fold_s, axis=0)
+        frac_bg, frac_sel = np.full(k, np.nan), np.full(k, np.nan)
+        thr_bg, thr_sel = np.full(k, np.nan), np.full(k, np.nan)
+        for j, cols in own_copies.items():
+            frac_bg[j] = np.mean(fold_bg[:, j] > fold_bg[:, cols].max(axis=1))
+            frac_sel[j] = np.mean(fold_sel[:, j] > fold_sel[:, cols].max(axis=1))
+            thr_bg[j], thr_sel[j] = imp_bg[cols].max(), imp_sel[cols].max()   # descriptive only
+        bg_pass = np.nan_to_num(frac_bg, nan=0.0) >= a.used_frac_folds    # shadow rows (NaN) never pass
+        sel_pass = np.nan_to_num(frac_sel, nan=0.0) >= a.used_frac_folds
+    thr_bg = np.broadcast_to(thr_bg, (k,)); thr_sel = np.broadcast_to(thr_sel, (k,))
     p_sel = (1 + (imp_sel_null >= imp_sel).sum(axis=0)) / (1 + a.n_null)
     z_sel = (imp_sel - imp_sel_null.mean(axis=0)) / imp_sel_null.std(axis=0, ddof=1)
     # NOTE (30/11/2026): corrected p values over the real features (shadows excluded): BH and max-T (see header)
@@ -540,27 +604,30 @@ for contrast in a.contrasts:
     if n_sd0:
         log(f"  {contrast}: {n_sd0} real features with null sd 0 (never used in the null reruns): left out of the max-T")
     for j, name in enumerate(names):
-        bg_sig = bool(imp_bg[j] > thr_bg)
-        sel_sig = bool(imp_sel[j] > thr_sel and p_sel[j] < a.alpha)
+        bg_sig = bool(bg_pass[j])                                   # NOTE (01/12/2026): shadow condition as a vector
+        sel_sig = bool(sel_pass[j] and p_sel[j] < a.alpha)
         label = {(True, False): "O", (False, True): "S", (True, True): "both", (False, False): "none"}[(bg_sig, sel_sig)]
         # NOTE (30/11/2026): same rule with the family-wise max-T p (NaN for shadows)
-        sel_sig_maxT = bool(imp_sel[j] > thr_sel and p_maxT[j] < a.alpha) if not is_shadow[j] else False
+        sel_sig_maxT = bool(sel_pass[j] and p_maxT[j] < a.alpha) if not is_shadow[j] else False
         label_maxT = {(True, False): "O", (False, True): "S", (True, True): "both",
                       (False, False): "none"}[(bg_sig, sel_sig_maxT)]
         xj = X[:, j]; ok = ~np.isnan(xj)
         direction = spearmanr(xj[ok], shap_mean[ok, j])[0] if ok.sum() > 2 else np.nan
         prior = (L.loc[name, contrast].strip().upper() if (L is not None and name in L.index) else "")
-        result_rows.append(dict(contrast=contrast, feature=name, shadow=bool(is_shadow[j]),
-                                imp_bg=imp_bg[j], imp_bg_sd=imp_bg_s[:, j].std(ddof=1), thr_bg=thr_bg, bg_sig=bg_sig,
-                                imp_sel=imp_sel[j], imp_sel_sd=imp_sel_s[:, j].std(ddof=1), thr_sel=thr_sel,
-                                imp_sel_null_mean=imp_sel_null[:, j].mean(), p_sel=p_sel[j], z_sel=z_sel[j],
-                                sel_sig=sel_sig, direction=direction, label=label, prior_label=prior,
-                                p_sel_bh=p_bh[j], p_sel_maxT=p_maxT[j], sel_sig_maxT=sel_sig_maxT,
-                                label_maxT=label_maxT))   # NOTE (30/11/2026)
+        row = dict(contrast=contrast, feature=name, shadow=bool(is_shadow[j]),
+                   imp_bg=imp_bg[j], imp_bg_sd=imp_bg_s[:, j].std(ddof=1), thr_bg=thr_bg[j], bg_sig=bg_sig,
+                   imp_sel=imp_sel[j], imp_sel_sd=imp_sel_s[:, j].std(ddof=1), thr_sel=thr_sel[j],
+                   imp_sel_null_mean=imp_sel_null[:, j].mean(), p_sel=p_sel[j], z_sel=z_sel[j],
+                   sel_sig=sel_sig, direction=direction, label=label, prior_label=prior,
+                   p_sel_bh=p_bh[j], p_sel_maxT=p_maxT[j], sel_sig_maxT=sel_sig_maxT,
+                   label_maxT=label_maxT)   # NOTE (30/11/2026)
+        if a.shadow_mode == "per_feature":   # NOTE (01/12/2026): fraction of folds won against its own copies
+            row.update(frac_folds_bg=frac_bg[j], frac_folds_sel=frac_sel[j])
+        result_rows.append(row)
     R = pd.DataFrame([r for r in result_rows if r["contrast"] == contrast])
     real, shad = R[~R["shadow"]], R[R["shadow"]]
     log(f"  {contrast}: labels {real['label'].value_counts().to_dict()}; shadows with p_sel < {a.alpha}: "
-        f"{int((shad['p_sel'] < a.alpha).sum())} of {len(shad)} (shadows can never pass the max-of-shadows rule)")
+        f"{int((shad['p_sel'] < a.alpha).sum())} of {len(shad)} (shadows can never pass the shadow rule)")
     log(f"  {contrast}: labels with max-T p (family-wise) {real['label_maxT'].value_counts().to_dict()}; "
         f"S/both with max-T: {sorted(real.loc[real['label_maxT'].isin(['S', 'both']), 'feature'])}")   # NOTE (30/11/2026)
     if L is not None:
