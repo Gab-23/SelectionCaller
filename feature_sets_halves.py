@@ -6,19 +6,27 @@ Halves  : A = odd autosomes, B = even autosomes + X (whole chromosomes, so bins 
 Labels  : pilot_interaction_identity.py run on each half alone (both tests: beats shadows AND bootstrap p < alpha,
           uncorrected; column `label` of chained_identity.tsv): O / S / both / none per contrast.
 Models  : two-part chained model as in the pilot (background on synonymous counts, selection on top with the background
-          as offset), with different predictor sets per part. S never in the background, "both" never in the
-          selection part (Gab: "both" only in the background).
-            M1  background O + both + none   selection O + none      (all predictors except S)
-            M2  background O + both          selection O             (significant predictors only)
-            M3  background O + both          selection O + S         (+ selection candidates)
+          as offset), with different predictor sets per part.
+          NOTE (01/12/2026, Gab): the 30/11 models M1 / M2 / M3 (O predictors also in the selection part) are replaced.
+          The selection part is ALWAYS S only (not fitted when the half has no S: selection multiplier = 1, the chain is
+          the background offset alone). Only the BACKGROUND set changes, and S is NEVER in the background:
+            ALL      O + both + none   (reference: with S in the selection part, every predictor is in the chain)
+            O        O
+            O+both   O + both
+            O+none   O + none
 Training: on the labelling half. Offset of the selection part = background log-rate predicted OUT OF FOLD within the
           training half (leave one chromosome out), as in the pilot (the selection model never sees a background fitted
           on its own synonymous counts). Final background = fitted on the whole training half.
 Test    : the other half (never used for labels nor training). Mean over SEEDS of the predictions.
           dev_bg_syn       deviance explained on synonymous counts by the background (vs a constant rate per site)
           dev_sel_on_top   deviance explained on the contrast counts by the selection part, over its offset
+          dev_con_offset   NOTE (30/11/2026): deviance explained on the contrast (nonsynonymous) counts by the background
+                           offset alone (vs a constant rate per site)
+          dev_con_total    NOTE (30/11/2026): same, by the full chain (background offset + selection part)
           driver AUC / AP (over base rate) of the log selection multiplier (prediction / offset) on cohort OG / TSG
           bins (dist.to.closest.OG/TSG == 0), p by circular shift of the driver labels (N_SHIFTS) on the test bins.
+          NOTE (01/12/2026): column `score` = selection_multiplier (only when S exist) or background_rate (driver AUC
+          / AP of the background log-rate itself: sponge check).
 Feature preprocessing: as pilot_interaction_identity.py with --gene_na_to_zero (gene-level NA -> 0, dist NA -> 2 Mb,
           eigenvectors oriented by GC per chromosome; other NA left to XGBoost); exposure = context-weighted sites.
 Inputs (hardcoded, cluster): data/feature_matrix/<dataset of the cohort>,
@@ -141,9 +149,15 @@ for train_h, test_h in (("A", "B"), ("B", "A")):
         if missing:
             sys.exit(f"ERROR: labelled features not in the dataset: {missing}")
         sets = {k: list(L.index[L == k]) for k in ("O", "S", "both", "none")}
-        MODELS = {"M1_all_but_S": (sets["O"] + sets["both"] + sets["none"], sets["O"] + sets["none"]),
-                  "M2_significant": (sets["O"] + sets["both"], sets["O"]),
-                  "M3_significant_plus_S": (sets["O"] + sets["both"], sets["O"] + sets["S"])}
+        # NOTE (01/12/2026, Gab): M1/M2/M3 replaced. The selection part is ALWAYS S only; the sets below change the
+        # BACKGROUND only, and S is NEVER in the background. Reference ALL = every predictor used somewhere in the chain
+        # (background O + both + none, selection S). Without S predictors the selection part is not fitted (selection
+        # multiplier = 1: background offset only).
+        bg_sets = {"ALL": sets["O"] + sets["both"] + sets["none"],
+                   "O": sets["O"],
+                   "O+both": sets["O"] + sets["both"],
+                   "O+none": sets["O"] + sets["none"]}
+        MODELS = {name: (feats, sets["S"]) for name, feats in bg_sets.items()}
         log(f"train {train_h} -> test {test_h}, {contrast}: O {len(sets['O'])}, S {len(sets['S'])} {sets['S']}, "
             f"both {len(sets['both'])} {sets['both']}, none {len(sets['none'])}")
         keep = ((D["cds_bp"].fillna(0) >= MIN_EXONIC_BP) & (D[SYN[1]] > 0) & (D[con_sites] > 0)
@@ -163,11 +177,14 @@ for train_h, test_h in (("A", "B"), ("B", "A")):
                                   n=len(bg_feats), features=",".join(bg_feats)))
             used_rows.append(dict(train=train_h, contrast=contrast, model=model, part="selection",
                                   n=len(sel_feats), features=",".join(sel_feats)))
-            if not bg_feats or not sel_feats:
-                log(f"  {model}: empty predictor set (background {len(bg_feats)}, selection {len(sel_feats)}): skipped")
+            # NOTE (01/12/2026): an empty selection set no longer skips the model (background-only chain); an empty
+            # background set still does (e.g. the S-only background when there are no S predictors)
+            if not bg_feats:
+                log(f"  {model}: empty background set (selection {len(sel_feats)}): skipped")
                 continue
             Xb_tr, Xb_te = tr[bg_feats].to_numpy(float), te[bg_feats].to_numpy(float)
-            Xs_tr, Xs_te = tr[sel_feats].to_numpy(float), te[sel_feats].to_numpy(float)
+            if sel_feats:
+                Xs_tr, Xs_te = tr[sel_feats].to_numpy(float), te[sel_feats].to_numpy(float)
             bg_te_sum, logmult_te_sum, pred_con_sum, off_con_sum = 0.0, 0.0, 0.0, 0.0
             for seed in SEEDS:
                 # out-of-fold background on the training half (leave one chromosome out) -> offsets of the selection part
@@ -181,9 +198,12 @@ for train_h, test_h in (("A", "B"), ("B", "A")):
                 # selection part: class scale on top of the background, then the model with the offset
                 scale = np.log(y_con_tr.sum() / (s_con_tr * np.exp(bg_oof)).sum())
                 off_tr = np.log(s_con_tr) + bg_oof + scale
-                sel = fit(Xs_tr, y_con_tr, off_tr, seed)
                 off_te = np.log(s_con_te) + bg_te + scale
-                pred_te = sel.predict(xgb.DMatrix(Xs_te, base_margin=off_te))
+                if sel_feats:
+                    sel = fit(Xs_tr, y_con_tr, off_tr, seed)
+                    pred_te = sel.predict(xgb.DMatrix(Xs_te, base_margin=off_te))
+                else:
+                    pred_te = np.exp(off_te)    # NOTE (01/12/2026): no S predictors -> prediction = background offset
                 bg_te_sum += bg_te
                 logmult_te_sum += np.log(pred_te) - off_te
                 pred_con_sum += pred_te
@@ -194,14 +214,29 @@ for train_h, test_h in (("A", "B"), ("B", "A")):
             const_syn = s_syn_te * y_syn_te.sum() / s_syn_te.sum()
             dev_bg = 1 - deviance(y_syn_te, s_syn_te * np.exp(bg_te)) / deviance(y_syn_te, const_syn)
             dev_sel = 1 - deviance(y_con_te, pred_con) / deviance(y_con_te, off_con)
-            dm = driver_metrics(logmult_te, flags_te, np.random.default_rng(1))
-            for g, v in dm.items():
-                rows.append(dict(cohort=cohort, train=train_h, test=test_h, contrast=contrast, model=model,
-                                 n_bg=len(bg_feats), n_sel=len(sel_feats), n_test_bins=len(te),
-                                 dev_bg_syn=dev_bg, dev_sel_on_top=dev_sel, group=g, **v))
-            log(f"  {model} (bg {len(bg_feats)}, sel {len(sel_feats)}): test dev_bg_syn {dev_bg:.4f}, dev_sel_on_top "
-                f"{dev_sel:.4f}; driver AUC any {dm['any']['auc']:.3f} (p {dm['any']['p_shift']:.3f}, AP "
-                f"{dm['any']['ap_over_base']:.1f}x), OG {dm['OG']['auc']:.3f}, TSG {dm['TSG']['auc']:.3f}")
+            # NOTE (30/11/2026): nonsynonymous deviance explained vs a constant rate per site (Gab)
+            const_con = s_con_te * y_con_te.sum() / s_con_te.sum()
+            dev_con_offset = 1 - deviance(y_con_te, off_con) / deviance(y_con_te, const_con)
+            dev_con_total = 1 - deviance(y_con_te, pred_con) / deviance(y_con_te, const_con)
+            # NOTE (01/12/2026): driver metrics for two scores (column `score`): the selection multiplier (only when the
+            # selection part is fitted; otherwise it is constant) and the background log-rate itself (is the
+            # synonymous background driver-like? = sponge check)
+            if not sel_feats:
+                dev_sel = np.nan
+            scores = {"background_rate": bg_te}
+            if sel_feats:
+                scores["selection_multiplier"] = logmult_te
+            for score_name, score in scores.items():
+                dm = driver_metrics(score, flags_te, np.random.default_rng(1))
+                for g, v in dm.items():
+                    rows.append(dict(cohort=cohort, train=train_h, test=test_h, contrast=contrast, model=model,
+                                     n_bg=len(bg_feats), n_sel=len(sel_feats), n_test_bins=len(te),
+                                     dev_bg_syn=dev_bg, dev_sel_on_top=dev_sel, dev_con_offset=dev_con_offset,
+                                     dev_con_total=dev_con_total, score=score_name, group=g, **v))
+                log(f"  {model} (bg {len(bg_feats)}, sel {len(sel_feats)}): test dev_bg_syn {dev_bg:.4f}, dev_sel_on_top "
+                    f"{dev_sel:.4f}, dev_con_total {dev_con_total:.4f}; {score_name} driver AUC any {dm['any']['auc']:.3f} "
+                    f"(p {dm['any']['p_shift']:.3f}, AP {dm['any']['ap_over_base']:.1f}x), OG {dm['OG']['auc']:.3f}, "
+                    f"TSG {dm['TSG']['auc']:.3f}")
 pd.DataFrame(rows).to_csv(f"{out_dir}/feature_sets_eval.tsv", sep="\t", index=False)
 pd.DataFrame(used_rows).to_csv(f"{out_dir}/feature_sets_used.tsv", sep="\t", index=False)
 log(f"written {out_dir}/feature_sets_eval.tsv, feature_sets_used.tsv")
