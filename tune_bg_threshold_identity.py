@@ -62,6 +62,9 @@ Outputs (--out_dir)
   comparison.tsv    per config (and correction): feature counts, deviance explained, driver AUC / AP
   control_null.tsv  per random draw: correction, draw, metrics
   detection_excess.tsv  (02/12) part A, per background config
+  bins.tsv          (02/12, only with --save_bins) per bin: binID, observed count of the class, background offset of
+                    the O-set (expected, seed mean), selection prediction of each main config (seed mean), driver flags
+                    and the values of every S-set feature; for figures of single cases (e.g. plot_haplo_case.py)
   settings.tsv      the arguments
 Usage (cluster, pilot env, repository root; same arguments as the pilot run, plus --run_dir):
   python tune_bg_threshold_identity.py --dataset data/feature_matrix/<20 kb dataset> --gene_na_to_zero \
@@ -100,6 +103,8 @@ p.add_argument("--alpha", type=float, default=0.05)
 p.add_argument("--random_seed", type=int, default=1)
 p.add_argument("--n_jobs", type=int, default=4)
 p.add_argument("--workers", type=int, default=1, help="control draws fitted in parallel threads")
+p.add_argument("--save_bins", action="store_true",
+               help="NOTE (02/12/2026): write bins.tsv (per-bin observed, offset and predictions of the main configs)")
 p.add_argument("--out_dir", required=True)
 a = p.parse_args()
 control_seeds = a.control_seeds if a.control_seeds is not None else a.seeds[:1]
@@ -417,17 +422,24 @@ def chained_metrics(bg_feats, sel_feats, seeds, nthread, boot=False):
         pc_s.append(pred_con); po_s.append(pred_off)
     out = pd.DataFrame(rows).mean().to_dict()
     pc, po = np.mean(pc_s, axis=0), np.mean(po_s, axis=0)
+    if boot:   # NOTE (02/12/2026): main configs only (main thread, never the parallel control draws), for --save_bins
+        LAST_PRED["pc"], LAST_PRED["po"] = pc, po
     out.update(ranking_metrics(excess_score(y_con, pc), "resid_"))
     out.update(group_metrics(pc, po, boot, np.random.default_rng(a.random_seed + 7)))
     return out
 
 
 comp_rows, null_rows = [], []
+LAST_PRED, BIN_COLS = {}, {}   # NOTE (02/12/2026): seed-mean predictions of the main configs (--save_bins)
 def add(config, corr, bg_feats, sel_feats, seeds, **extra):
     log(f"  fitting {config} [{corr}]: bg {len(bg_feats)} / sel {len(sel_feats)} features, seeds {seeds}")
     t_cfg = time.time()
     m = chained_metrics(bg_feats, sel_feats, seeds, a.n_jobs, boot=True)   # NOTE (02/12/2026): SE for the configs
     log(f"    {config} [{corr}] done in {time.time() - t_cfg:.0f}s")
+    if a.save_bins and config != "S_isolated_control_seeds":
+        tag = config if corr == "-" else f"{config}_{corr}"
+        BIN_COLS[f"pred_{tag}"] = LAST_PRED["pc"]
+        BIN_COLS[f"offset_{tag}"] = LAST_PRED["po"]
     comp_rows.append(dict(config=config, correction=corr, n_bg_features=len(bg_feats), n_sel_features=len(sel_feats),
                           seeds=" ".join(map(str, seeds)), bg_features=",".join(bg_feats),
                           sel_features=",".join(sel_feats), **m, **extra))
@@ -517,6 +529,15 @@ for config, bg_feats in (("bg_O", O_set), ("bg_all", FEATS)):
         f"{row.get('excess_ap_over_base_any', np.nan):.2f}x; obs/exp any {row['oe_offset_any']:.2f} "
         f"(se {row.get('oe_offset_any_se', np.nan):.2f}), non-driver {row['oe_offset_nondriver']:.3f}")
 pd.DataFrame(exc_rows).to_csv(f"{a.out_dir}/detection_excess.tsv", sep="\t", index=False)
+if a.save_bins:   # NOTE (02/12/2026)
+    B = pd.DataFrame({"binID": d["binID"], "chr": d["chr"], "idx": d["idx"], "observed": y_con, "sites": s_con,
+                      "driver_OG": flags["OG"], "driver_TSG": flags["TSG"]})
+    for f_ in sorted(set(sum(S_sets.values(), [])), key=FEATS.index):
+        B[f_] = d[f_].to_numpy()
+    for k_, v in BIN_COLS.items():
+        B[k_] = v
+    B.to_csv(f"{a.out_dir}/bins.tsv", sep="\t", index=False)
+    log(f"  written bins.tsv ({len(B)} bins, {len(BIN_COLS) // 2} configs)")
 pd.DataFrame(comp_rows).to_csv(f"{a.out_dir}/comparison.tsv", sep="\t", index=False)
 pd.DataFrame(null_rows).to_csv(f"{a.out_dir}/control_null.tsv", sep="\t", index=False)
 log(f"written sweep.tsv, tuned_labels.tsv, comparison.tsv, control_null.tsv, detection_excess.tsv, settings.tsv in "
