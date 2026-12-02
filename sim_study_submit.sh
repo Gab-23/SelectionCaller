@@ -7,6 +7,9 @@
 # with SLURM dependencies (afterok). Pilot settings = the real n2000 runs (3 seeds, 1 null seed, interleaved blocks of
 # 100 bins, 300 trees, --gene_na_to_zero, --rng_per_contrast), missense only (the simulated selection is on missense).
 # Outputs: analyses/v4/sim_study/<COHORT>/<scenario>/rep<r>/ {sim_dataset.tsv, truth.tsv, world.tsv, pilot/, logs/}
+# NOTE (02/12/2026): time limits set to ~10x the measured runtimes (generate ~10 s -> 10 min; unchained ~1.5 min,
+#   null part ~4.6 min, merge ~3.5-6 min -> 1 h each) and partition short: with 12 h requests the jobs could not be
+#   backfilled and waited on "Priority" with most of the partition idle.
 # Safety: by default it only PRINTS the sbatch commands (dry run) and the number of jobs; set CONFIRM=1 to submit.
 #   Worlds whose pilot/chained_identity.tsv already exists are skipped (FORCE=1 to redo them).
 # Usage:
@@ -21,7 +24,7 @@ COHORTS=${COHORTS:-"LUAD BRCA"}
 REPS=${REPS:-"$(seq -s ' ' 1 10)"}
 N_NULL=${N_NULL:-200}
 N_PARTS=${N_PARTS:-4}
-PARTITION=${PARTITION:-medium}
+PARTITION=${PARTITION:-short}   # NOTE (02/12/2026): short (8 h limit, served before medium on the same nodes)
 CONFIRM=${CONFIRM:-0}
 FORCE=${FORCE:-0}
 UNCHAINED_ONLY=${UNCHAINED_ONLY:-0}   # NOTE (02/12/2026): 1 = only the unchained fit, for worlds generated before it existed
@@ -70,7 +73,7 @@ for C in ${COHORTS}; do
             OUT=analyses/v4/sim_study/${C}/${S}/rep${R}
             if [[ "${UNCHAINED_ONLY}" == "1" ]]; then   # existing worlds only, no generation / test jobs
                 if [[ -f "${OUT}/sim_dataset.tsv" && ! -f "${OUT}/unchained_importance.tsv" ]]; then
-                    submit -p "${PARTITION}" -c 30 --mem=16G --time=02:00:00 -J "sim_${C}_${S}_r${R}_unch" \
+                    submit -p "${PARTITION}" -c 30 --mem=16G --time=01:00:00 -J "sim_${C}_${S}_r${R}_unch" \
                         -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30" >/dev/null
                     n_worlds=$(( n_worlds + 1 )); n_jobs=$(( n_jobs + 1 ))
                 else
@@ -88,20 +91,20 @@ for C in ${COHORTS}; do
             fi
             [[ "${CONFIRM}" == "1" ]] && mkdir -p "${OUT}/logs" "${OUT}/pilot"   # folders only on a real submission
             TAG=sim_${C}_${S}_r${R}
-            gen=$(submit -p "${PARTITION}" -c 4 --mem=16G --time=01:00:00 -J "${TAG}_gen" -o "${OUT}/logs/gen.out" --wrap \
+            gen=$(submit -p "${PARTITION}" -c 4 --mem=16G --time=00:10:00 -J "${TAG}_gen" -o "${OUT}/logs/gen.out" --wrap \
                 "${ENV} && python sim_semisynthetic_dataset.py --dataset data/feature_matrix/${DS[$C]} --exposure_file analyses/v4/${C}/20000bp/context_weighted_sites_pooled/bin_weighted_sites.tsv --scenario ${S} --rep ${R} ${BASE[$C]} --out_dir ${OUT}")
             # NOTE (02/12/2026, Gab): unchained reference model (one model on missense, no synonymous background)
-            submit -p "${PARTITION}" -c 30 --mem=16G --time=02:00:00 --dependency=afterok:${gen} -J "${TAG}_unch" \
+            submit -p "${PARTITION}" -c 30 --mem=16G --time=01:00:00 --dependency=afterok:${gen} -J "${TAG}_unch" \
                 -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30" >/dev/null
             parts=""
             for (( k = 0; k < N_PARTS; k++ )); do
                 s0=$(( k * PART_SIZE )); s1=$(( s0 + PART_SIZE ))
-                pid=$(submit -p "${PARTITION}" -c 30 --mem=16G --time=12:00:00 --dependency=afterok:${gen} -J "${TAG}_p${k}" \
+                pid=$(submit -p "${PARTITION}" -c 30 --mem=16G --time=01:00:00 --dependency=afterok:${gen} -J "${TAG}_p${k}" \
                     -o "${OUT}/logs/part_${s0}_${s1}.out" --wrap \
                     "${ENV} && python pilot_interaction_identity.py --dataset ${OUT}/sim_dataset.tsv ${PILOT_ARGS} --null_range ${s0} ${s1} --null_workers 15 --n_jobs 30 --out_dir ${OUT}/pilot")
                 parts="${parts}:${pid}"
             done
-            submit -p "${PARTITION}" -c 60 --mem=32G --time=12:00:00 --dependency=afterok${parts} -J "${TAG}_merge" \
+            submit -p "${PARTITION}" -c 60 --mem=32G --time=01:00:00 --dependency=afterok${parts} -J "${TAG}_merge" \
                 -o "${OUT}/logs/merge.out" --wrap \
                 "${ENV} && python pilot_interaction_identity.py --dataset ${OUT}/sim_dataset.tsv ${PILOT_ARGS} --null_parts_dir ${OUT}/pilot --n_jobs 60 --out_dir ${OUT}/pilot" > /tmp/sim_merge_id.$$
             [[ "${CONFIRM}" == "1" ]] && echo "gen ${gen} parts ${parts#:} merge $(cat /tmp/sim_merge_id.$$) $(date)" > "${OUT}/logs/submitted.txt"
