@@ -45,7 +45,7 @@ ROOT=/hpcnfs/scratch/MS/ieo7429/SelectionCaller
 ENV="source ~/miniforge3/etc/profile.d/conda.sh && conda activate ${ROOT}/.snakemake/conda/56a4e7b4dc24521ebcee3d03f716b893_ && export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1"
 declare -A DS=([BRCA]=hg38_binned_20000_0_20_50_500000_MCF10A_MCF10A_15_200_1_6_BRCA_female_50_0.2_f_breast_carcinoma_BRCA_Female_0.5_4_v45_BREAST_PrimaryCulture_hg38lift_mnemonics_BRCA_0.2_BRCA_v11 \
                [LUAD]=hg38_binned_20000_0_20_50_500000_T2P_LUNG_15_200_1_6_LUAD_ALL_50_0.2_ALL_lung_carcinoma_adenocarcinoma_LUAD_ALL_0.5_4_v45_LUNG_PrimaryTissue_hg38lift_mnemonics_LUAD_0.2_LUAD_v11)
-PILOT_ARGS="--gene_na_to_zero --contrasts mut_mis --block_bins 100 --rng_per_contrast --n_null ${N_NULL} --null_seeds 1 --seeds 1 2 3"
+PILOT_ARGS_BASE="--gene_na_to_zero --block_bins 100 --rng_per_contrast --n_null ${N_NULL} --null_seeds 1 --seeds 1 2 3"
 
 if [[ "$(pwd -P)" != "${ROOT}" ]]; then
     echo "ERROR: run from ${ROOT} (now in $(pwd -P))" >&2; exit 1
@@ -71,10 +71,14 @@ for C in ${COHORTS}; do
     for S in ${scen}; do
         for R in ${REPS}; do
             OUT=analyses/v4/sim_study/${C}/${S}/rep${R}
+            # NOTE (02/12/2026): the truncating-like scenario has its selection on truncating counts (set before the
+            # UNCHAINED_ONLY branch, which uses it too)
+            if [[ "${S}" == trunc_like* ]]; then CONTRAST=mut_trunc; else CONTRAST=mut_mis; fi
+            PILOT_ARGS="${PILOT_ARGS_BASE} --contrasts ${CONTRAST}"
             if [[ "${UNCHAINED_ONLY}" == "1" ]]; then   # existing worlds only, no generation / test jobs
                 if [[ -f "${OUT}/sim_dataset.tsv" && ! -f "${OUT}/unchained_importance.tsv" ]]; then
                     submit -p "${PARTITION}" -c 30 --mem=16G --time=01:00:00 -J "sim_${C}_${S}_r${R}_unch" \
-                        -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30" >/dev/null
+                        -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30 --contrast ${CONTRAST}" >/dev/null
                     n_worlds=$(( n_worlds + 1 )); n_jobs=$(( n_jobs + 1 ))
                 else
                     n_skipped=$(( n_skipped + 1 ))
@@ -95,7 +99,7 @@ for C in ${COHORTS}; do
                 "${ENV} && python sim_semisynthetic_dataset.py --dataset data/feature_matrix/${DS[$C]} --exposure_file analyses/v4/${C}/20000bp/context_weighted_sites_pooled/bin_weighted_sites.tsv --scenario ${S} --rep ${R} ${BASE[$C]} --out_dir ${OUT}")
             # NOTE (02/12/2026, Gab): unchained reference model (one model on missense, no synonymous background)
             submit -p "${PARTITION}" -c 30 --mem=16G --time=01:00:00 --dependency=afterok:${gen} -J "${TAG}_unch" \
-                -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30" >/dev/null
+                -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30 --contrast ${CONTRAST}" >/dev/null
             parts=""
             for (( k = 0; k < N_PARTS; k++ )); do
                 s0=$(( k * PART_SIZE )); s1=$(( s0 + PART_SIZE ))

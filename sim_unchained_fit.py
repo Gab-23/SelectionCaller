@@ -27,12 +27,15 @@ p_.add_argument("--n_trees", type=int, default=300)
 p_.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
 p_.add_argument("--block_bins", type=int, default=100)
 p_.add_argument("--max_buffer_bins", type=int, default=2)
+p_.add_argument("--contrast", default="mut_mis", choices=["mut_mis", "mut_trunc"],
+                help="NOTE (02/12/2026): the class modelled (mut_trunc for the truncating-like scenario)")
 a = p_.parse_args()
 XGB_PARAMS = dict(max_depth=5, eta=0.05, subsample=0.8, colsample_bytree=0.8, min_child_weight=10, tree_method="hist")
 
 d = pd.read_csv(f"{a.world_dir}/sim_dataset.tsv", sep="\t")
 FEATS = [c for c in d.columns if not c.startswith(("mut_n_", "sites_")) and c not in ("binID", "cds_bp")]
-y, s = d["mut_n_mis"].to_numpy(float), d["sites_mis"].to_numpy(float)
+cls = a.contrast.split("_")[1]
+y, s = d[f"mut_n_{cls}"].to_numpy(float), d[f"sites_{cls}"].to_numpy(float)
 X = d[FEATS].to_numpy(float)
 chroms = d["binID"].str.split("_").str[0].to_numpy()
 
@@ -72,7 +75,7 @@ for seed in a.seeds:
 imps = np.array(imps)
 out = pd.DataFrame({"feature": FEATS, "imp_unchained": imps.mean(axis=0),
                     "imp_unchained_sd": imps.std(axis=0, ddof=1) if len(a.seeds) > 1 else np.nan,
-                    "dev_expl_unchained_on_mis": np.mean(devs)})
+                    "dev_expl_unchained_on_mis": np.mean(devs), "contrast": a.contrast})
 out.to_csv(f"{a.world_dir}/unchained_importance.tsv", sep="\t", index=False)
-print(f"unchained model: {len(FEATS)} features, seeds {a.seeds}, held-out deviance explained on missense "
+print(f"unchained model ({a.contrast}): {len(FEATS)} features, seeds {a.seeds}, held-out deviance explained "
       f"{np.mean(devs):.4f}; written {a.world_dir}/unchained_importance.tsv")

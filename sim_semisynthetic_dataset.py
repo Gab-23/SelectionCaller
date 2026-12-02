@@ -44,7 +44,12 @@ import numpy as np, pandas as pd
 from scipy.stats import norm, spearmanr
 
 BASELINE = dict(N_O=4, SD_LOG_SUPPLY=0.5, Q_BROAD=0.1, M_BROAD=3.0, M_NEG=0.7, GAMMA_C=0.1, N_RARE=20, M_RARE=4.0,
-                C_LOCAL_FRAC=0.02, GAMMA_LOCAL=0.5, COPY_R=0.0, FREE_FRAC=0.005, M_FREE=3.0, SD_NOISE=0.0)
+                C_LOCAL_FRAC=0.02, GAMMA_LOCAL=0.5, COPY_R=0.0, FREE_FRAC=0.005, M_FREE=3.0, SD_NOISE=0.0,
+                SEL_TRUNC=0, TOP_FRAC=0.1)
+# NOTE (02/12/2026, Gab: truncating-like scenario): SEL_TRUNC = 1 puts the selection and the non-synonymous-specific
+# supply (C, local C) on the TRUNCATING counts instead of the missense ones (missense then carries supply only; run the
+# pilot with --contrasts mut_trunc). TOP_FRAC = share of genes in the top set of the S_broad feature (default 0.1, the
+# top decile used so far); the S_neg top set stays the top decile.
 # NOTE (02/12/2026, calibration): SD_NOISE = sd of a bin-level log-normal factor shared by ALL classes and carried by no
 # feature (supply that no predictor explains: unmodelled processes, patient heterogeneity). Without it the simulated
 # worlds were far easier than the real ones (background deviance on synonymous 0.44 vs 0.21 in LUAD). Drawn from its
@@ -79,7 +84,12 @@ SCENARIOS = {"baseline": {},
              # NOTE (02/12/2026, Gab): NO selection of any kind (broad, rare, negative, free drivers all off; their
              # features become "none (inactive ...)"): does the test call S when there is nothing? C on / C off
              "no_sel": dict(M_BROAD=1.0, M_RARE=1.0, M_NEG=1.0, M_FREE=1.0),
-             "no_sel_C0": dict(M_BROAD=1.0, M_RARE=1.0, M_NEG=1.0, M_FREE=1.0, GAMMA_C=0.0, GAMMA_LOCAL=0.0)}
+             "no_sel_C0": dict(M_BROAD=1.0, M_RARE=1.0, M_NEG=1.0, M_FREE=1.0, GAMMA_C=0.0, GAMMA_LOCAL=0.0),
+             # NOTE (02/12/2026, Gab): copy of the one real success (haploinsufficiency on BRCA truncating, TSG obs/exp
+             # 10-14): selection on TRUNCATING counts, x10, and an S_broad feature that marks the selected genes
+             # SPECIFICALLY (drivers = 50% of its top 1% genes, ~40 genes, instead of 2% of its top decile); rare and
+             # free drivers x10 too. Absolute values (a regime, not a level of the calibrated baseline).
+             "trunc_like": dict(SEL_TRUNC=1, TOP_FRAC=0.01, Q_BROAD=0.5, M_BROAD=10.0, M_RARE=10.0, M_FREE=10.0)}
 MIN_EXONIC_BP, GENE_GAP_BINS, PROXY_R = 500, 2, 0.5
 
 p_ = argparse.ArgumentParser()
@@ -193,10 +203,10 @@ if n_genes < 200:   # roles need enough genes (top decile, rare genes, free driv
 gene_mean = lambda v: pd.Series(v).groupby(gene).mean().to_numpy()   # per gene
 
 
-def top_decile(gm):
-    """NOTE (02/12/2026, triple check): exactly 10% of the genes with the highest value; ties broken at random
+def top_decile(gm, frac=0.1):
+    """NOTE (02/12/2026, triple check): exactly 10% (frac) of the genes with the highest value; ties broken at random
     (with ties, '>= 90th percentile' could select far more than 10% and inflate the planted effect)."""
-    k = int(round(0.1 * len(gm)))
+    k = max(1, int(round(frac * len(gm))))
     order = np.lexsort((rng.random(len(gm)), -gm))      # by value (descending), random among ties
     tied = float(np.mean(gm == gm[order[k - 1]]))
     return np.sort(order[:k]), tied
@@ -212,7 +222,7 @@ log_supply = P["SD_LOG_SUPPLY"] * (log_supply - log_supply.mean()) / log_supply.
 selection = np.ones(n)
 # S_broad: top decile genes (gene mean of the feature), each a driver with prob Q_BROAD
 gm = gene_mean(Z[S_broad])
-top_broad, tied_broad = top_decile(gm)
+top_broad, tied_broad = top_decile(gm, P["TOP_FRAC"])
 broad_drivers = top_broad[rng.random(len(top_broad)) < P["Q_BROAD"]]
 selection[np.isin(gene, broad_drivers)] *= P["M_BROAD"]
 # S_neg: every top-decile gene depleted
@@ -255,9 +265,15 @@ if P["SD_NOISE"] > 0:   # NOTE (02/12/2026): unexplained bin-level supply, share
     noise = np.exp(noise) / np.average(np.exp(noise), weights=d["wsites_syn"].to_numpy())
     log_supply = log_supply + np.log(noise)
 mu_syn = d["wsites_syn"].to_numpy() * base * np.exp(log_supply)
-mu_mis = d["wsites_mis"].to_numpy() * base * K * np.exp(log_supply + P["GAMMA_C"] * Z[C_feat]) * local_C * selection
-mu_trunc = d["wsites_trunc"].to_numpy() * base * K_T * np.exp(log_supply)
+class_factor = np.exp(P["GAMMA_C"] * Z[C_feat]) * local_C * selection    # C, local C and selection: the selected class
+if P["SEL_TRUNC"] == 1:   # NOTE (02/12/2026): truncating-like scenario, missense carries supply only
+    mu_mis = d["wsites_mis"].to_numpy() * base * K * np.exp(log_supply)
+    mu_trunc = d["wsites_trunc"].to_numpy() * base * K_T * np.exp(log_supply) * class_factor
+else:                     # as before: selection and C on missense
+    mu_mis = d["wsites_mis"].to_numpy() * base * K * np.exp(log_supply) * class_factor
+    mu_trunc = d["wsites_trunc"].to_numpy() * base * K_T * np.exp(log_supply)
 y_syn, y_mis, y_trunc = rng.poisson(mu_syn), rng.poisson(mu_mis), rng.poisson(mu_trunc)
+y_sel, mu_sel = (y_trunc, mu_trunc) if P["SEL_TRUNC"] == 1 else (y_mis, mu_mis)   # the class carrying selection
 
 # ------------------------------------------------ outputs ------------------------------------------------
 out = pd.DataFrame({"binID": d["binID"], "cds_bp": d["cds_bp"], "mut_n_syn": y_syn, "mut_n_mis": y_mis,
@@ -315,11 +331,12 @@ summ = dict(scenario=a.scenario, rep=a.rep, base_set=" ".join(a.base_set), overr
             real_syn_zero_share=float((d["mut_n_syn"] == 0).mean()), sim_syn_zero_share=float((y_syn == 0).mean()),
             real_syn_var_mean=float(d["mut_n_syn"].var() / d["mut_n_syn"].mean()),
             sim_syn_var_mean=float(y_syn.var() / y_syn.mean()),
-            oe_positive_selection_bins=(float(y_mis[selection > 1].sum() / (mu_mis[selection > 1] /
+            selected_class="truncating" if P["SEL_TRUNC"] == 1 else "missense",
+            oe_positive_selection_bins=(float(y_sel[selection > 1].sum() / (mu_sel[selection > 1] /
                                                                           selection[selection > 1]).sum())
                                         if (selection > 1).any() else np.nan))   # no_sel: no selected bins
 pd.DataFrame([summ]).to_csv(f"{a.out_dir}/world.tsv", sep="\t", index=False)
-log(f"  roles: O {O_feats}, S_broad {S_broad} ({len(broad_drivers)} driver genes of {len(top_broad)} top-decile), "
+log(f"  roles: O {O_feats}, S_broad {S_broad} ({len(broad_drivers)} driver genes of {len(top_broad)} top-set genes, top {P['TOP_FRAC']:.0%}), "
     f"S_neg {S_neg} ({len(top_neg)} genes x{P['M_NEG']}; genes tied at the decile cut: broad {tied_broad:.1%}, neg "
     f"{tied_neg:.1%}), C {C_feat} (gamma {P['GAMMA_C']}), rare {len(rare_genes)} "
     f"genes x{P['M_RARE']}, free {len(free_genes)} genes x{P['M_FREE']}, local C {int(hot.sum())} bins")
