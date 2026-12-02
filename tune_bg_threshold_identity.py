@@ -44,7 +44,7 @@ Usage (cluster, pilot env, repository root; same arguments as the pilot run, plu
       --contrast mut_mis --run_dir analyses/v4/<C>/20000bp/chained_identity_wsites_n2000/mut_mis \
       --n_jobs 60 --out_dir analyses/v4/<C>/20000bp/bg_threshold_tuning/mut_mis
 """
-import argparse, os, sys, time
+import argparse, os, sys, time, threading
 import numpy as np, pandas as pd
 import xgboost as xgb
 from sklearn.metrics import roc_auc_score, average_precision_score
@@ -89,7 +89,10 @@ syn_count, syn_sites = "mut_n_syn", "wsites_syn"
 con_count, con_sites = {"mut_mis": ("mut_n_mis", "wsites_mis"), "mut_trunc": ("mut_n_trunc", "wsites_trunc")}[a.contrast]
 
 # ============================ data and feature set (copied from pilot_interaction_identity.py) ============================
+# NOTE (02/12/2026, Gab): progress log lines (reading, every background fit, every config, control draws with ETA)
+log(f"reading dataset {a.dataset}")
 D = pd.read_csv(a.dataset, sep="\t")
+log(f"  dataset read: {len(D)} rows, {D.shape[1]} columns; reading exposure {a.exposure_file}")
 W = pd.read_csv(a.exposure_file, sep="\t", dtype={"binID": str})
 need = ["binID", "wsites_syn", "wsites_mis", "wsites_trunc"]
 if [c for c in need if c not in W.columns]:
@@ -223,7 +226,11 @@ bg_cache = {}   # (feature set, seed) -> (lograte, pred_syn): each background is
 def background_all_seeds(feats, seeds):
     for s in seeds:
         if (tuple(feats), s) not in bg_cache:
+            t_fit = time.time()
             bg_cache[(tuple(feats), s)] = background(feats, s, a.n_jobs)
+            log(f"    background fit: {len(feats)} features, seed {s}: {time.time() - t_fit:.0f}s")
+        else:
+            log(f"    background fit: {len(feats)} features, seed {s}: cached")
     return [bg_cache[(tuple(feats), s)] for s in seeds]
 
 
@@ -232,7 +239,10 @@ candidates = [("all", 0.0, list(FEATS))]
 for q in SWEEP_QUANTILES:
     thr = float(np.quantile(SH["imp_bg"], q))
     candidates.append((q, thr, [f for f in FEATS if R.loc[f, "imp_bg"] > thr]))
-for q, thr, feats in candidates:
+log(f"=== 1. sweep: {len(candidates)} candidate sets ({len(set(tuple(f) for _, _, f in candidates))} distinct), "
+    f"{len(a.seeds)} seeds each")
+for i_c, (q, thr, feats) in enumerate(candidates):
+    log(f"  sweep {i_c + 1}/{len(candidates)}: q {q}, threshold {thr:.4g}, {len(feats)} features")
     if not feats:
         log(f"  sweep q {q}: threshold {thr:.4g} leaves no feature: skipped")
         sweep_rows.append(dict(quantile=q, threshold=thr, n_features=0))
@@ -266,6 +276,7 @@ log(f"tuned background threshold: shadow quantile {tuned_q} = {tuned_thr:.4g} (f
     f"1-SE bar {bar:.4f}); old rule (max) = {SH['imp_bg'].max():.4g}")
 
 # ================================== 2. labels with the tuned threshold ==================================
+log("=== 2. labels with the tuned background threshold")
 O_set = [f for f in FEATS if R.loc[f, "imp_bg"] > tuned_thr]
 beats_sel_shadow = R["imp_sel"] > R["thr_sel"]   # selection bar unchanged (max of the selection shadows)
 L = R[["imp_bg", "imp_sel", "thr_sel", "p_sel", "p_sel_bh", "p_sel_maxT"]].copy()
@@ -300,7 +311,10 @@ def chained_metrics(bg_feats, sel_feats, seeds, nthread):
 
 comp_rows, null_rows = [], []
 def add(config, corr, bg_feats, sel_feats, seeds, **extra):
+    log(f"  fitting {config} [{corr}]: bg {len(bg_feats)} / sel {len(sel_feats)} features, seeds {seeds}")
+    t_cfg = time.time()
     m = chained_metrics(bg_feats, sel_feats, seeds, a.n_jobs)
+    log(f"    {config} [{corr}] done in {time.time() - t_cfg:.0f}s")
     comp_rows.append(dict(config=config, correction=corr, n_bg_features=len(bg_feats), n_sel_features=len(sel_feats),
                           seeds=" ".join(map(str, seeds)), bg_features=",".join(bg_feats),
                           sel_features=",".join(sel_feats), **m, **extra))
@@ -310,6 +324,8 @@ def add(config, corr, bg_feats, sel_feats, seeds, **extra):
     return m
 
 
+log(f"=== 3. comparison of the feature sets (control: {a.n_random} draws per distinct S-set, seeds {control_seeds}, "
+    f"{a.workers} workers)")
 add("full", "-", FEATS, FEATS, a.seeds)
 add("only_O", "-", O_set, O_set, a.seeds)
 done_sets = {}
@@ -338,8 +354,22 @@ for corr, _ in CORRECTIONS:
         draws = [sorted(rng.choice(pool, size=k, replace=False), key=FEATS.index) for _ in range(a.n_random)]
         nthread = max(1, a.n_jobs // a.workers)
         background_all_seeds(O_set, control_seeds)   # fitted once here, shared by all draws
-        res = Parallel(n_jobs=a.workers, backend="threading")(
-            delayed(chained_metrics)(O_set, list(dr), control_seeds, nthread) for dr in draws)
+        # progress of the control draws: one line every ~10% of the draws, with elapsed time and a linear ETA
+        n_done, lock, t_ctrl = [0], threading.Lock(), time.time()
+        step = max(1, a.n_random // 10)
+
+        def one_draw(dr):
+            m = chained_metrics(O_set, list(dr), control_seeds, nthread)
+            with lock:
+                n_done[0] += 1
+                if n_done[0] % step == 0 or n_done[0] == a.n_random:
+                    el = time.time() - t_ctrl
+                    log(f"    {corr}: control draws {n_done[0]}/{a.n_random} done, {el:.0f}s elapsed, ETA "
+                        f"{el / n_done[0] * (a.n_random - n_done[0]):.0f}s")
+            return m
+
+        log(f"  {corr}: fitting {a.n_random} control draws of {k} non-S features ({a.workers} workers x {nthread} threads)")
+        res = Parallel(n_jobs=a.workers, backend="threading")(delayed(one_draw)(dr) for dr in draws)
         for i, (dr, m) in enumerate(zip(draws, res)):
             null_rows.append(dict(correction=corr, draw=i, sel_features=",".join(dr), **m))
         done_sets[key] = corr
