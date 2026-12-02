@@ -26,8 +26,8 @@ CONFIRM=${CONFIRM:-0}
 FORCE=${FORCE:-0}
 # LUAD-like baseline: every scenario; BRCA-like (sparse): the 6 scenarios agreed as most informative (rarity, C size,
 # collinear copy, weak supply) - override with SCENARIOS="..." (applies to every cohort)
-SCEN_LUAD="baseline rare_n5 rare_n60 rare_m2 rare_m8 broad_q03 broad_q30 broad_m2 broad_m6 C0 C_strong Clocal_strong copy_r07 copy_r095 neg_off neg_strong supply_weak supply_strong"
-SCEN_BRCA="baseline rare_n5 rare_m2 C_strong copy_r095 supply_weak"
+SCEN_LUAD="baseline rare_n5 rare_n60 rare_m2 rare_m8 broad_q03 broad_q30 broad_m2 broad_m6 C0 C_strong Clocal_strong copy_r07 copy_r095 neg_off neg_strong supply_weak supply_strong no_sel no_sel_C0"   # NOTE (02/12/2026): + no-selection worlds
+SCEN_BRCA="baseline rare_n5 rare_m2 C_strong copy_r095 supply_weak no_sel"
 
 ROOT=/hpcnfs/scratch/MS/ieo7429/SelectionCaller
 ENV="source ~/miniforge3/etc/profile.d/conda.sh && conda activate ${ROOT}/.snakemake/conda/56a4e7b4dc24521ebcee3d03f716b893_ && export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1"

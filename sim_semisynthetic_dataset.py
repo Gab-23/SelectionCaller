@@ -44,7 +44,12 @@ import numpy as np, pandas as pd
 from scipy.stats import norm, spearmanr
 
 BASELINE = dict(N_O=4, SD_LOG_SUPPLY=0.5, Q_BROAD=0.1, M_BROAD=3.0, M_NEG=0.7, GAMMA_C=0.1, N_RARE=20, M_RARE=4.0,
-                C_LOCAL_FRAC=0.02, GAMMA_LOCAL=0.5, COPY_R=0.0, FREE_FRAC=0.005, M_FREE=3.0)
+                C_LOCAL_FRAC=0.02, GAMMA_LOCAL=0.5, COPY_R=0.0, FREE_FRAC=0.005, M_FREE=3.0, SD_NOISE=0.0)
+# NOTE (02/12/2026, calibration): SD_NOISE = sd of a bin-level log-normal factor shared by ALL classes and carried by no
+# feature (supply that no predictor explains: unmodelled processes, patient heterogeneity). Without it the simulated
+# worlds were far easier than the real ones (background deviance on synonymous 0.44 vs 0.21 in LUAD). Drawn from its
+# own random generator, so SD_NOISE = 0 leaves every world exactly as before. BASELINE values are provisional until the
+# calibration grid (sim_calibrate_submit.sh) is read.
 # one factor at a time from the baseline (fixed before any run)
 SCENARIOS = {"baseline": {},
              "rare_n5": dict(N_RARE=5), "rare_n60": dict(N_RARE=60),
@@ -61,7 +66,11 @@ SCENARIOS = {"baseline": {},
              # 0.3^2)), broad S x4 in 30% of the high genes, rare S 20 genes x4, free drivers 1% x4, C gamma 0.3, no
              # negative S, no local C, no synthetic copy (the real features carry their own collinearity)
              "toy_match": dict(N_O=3, SD_LOG_SUPPLY=0.71, Q_BROAD=0.3, M_BROAD=4.0, M_NEG=1.0, GAMMA_C=0.3,
-                               N_RARE=20, M_RARE=4.0, GAMMA_LOCAL=0.0, COPY_R=0.0, FREE_FRAC=0.01, M_FREE=4.0)}
+                               N_RARE=20, M_RARE=4.0, GAMMA_LOCAL=0.0, COPY_R=0.0, FREE_FRAC=0.01, M_FREE=4.0),
+             # NOTE (02/12/2026, Gab): NO selection of any kind (broad, rare, negative, free drivers all off; their
+             # features become "none (inactive ...)"): does the test call S when there is nothing? C on / C off
+             "no_sel": dict(M_BROAD=1.0, M_RARE=1.0, M_NEG=1.0, M_FREE=1.0),
+             "no_sel_C0": dict(M_BROAD=1.0, M_RARE=1.0, M_NEG=1.0, M_FREE=1.0, GAMMA_C=0.0, GAMMA_LOCAL=0.0)}
 MIN_EXONIC_BP, GENE_GAP_BINS, PROXY_R = 500, 2, 0.5
 
 p_ = argparse.ArgumentParser()
@@ -70,8 +79,15 @@ p_.add_argument("--exposure_file", required=True)
 p_.add_argument("--scenario", required=True, choices=list(SCENARIOS))
 p_.add_argument("--rep", type=int, required=True, help="replicate: seed of the roles and of the counts")
 p_.add_argument("--out_dir", required=True)
+p_.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                help="NOTE (02/12/2026): override a parameter on top of the scenario (calibration grid), repeatable")
 a = p_.parse_args()
 P = dict(BASELINE, **SCENARIOS[a.scenario])
+for kv in a.set:
+    key, _, val = kv.partition("=")
+    if key not in BASELINE:
+        sys.exit(f"ERROR: --set {kv}: unknown parameter {key} (known: {sorted(BASELINE)})")
+    P[key] = type(BASELINE[key])(float(val)) if isinstance(BASELINE[key], (int, float)) else val
 # NOTE (02/12/2026): seed = (replicate, stable hash of the scenario name), so adding scenarios never changes the worlds
 # of the others (a position in a list would)
 rng = np.random.default_rng([a.rep, zlib.crc32(a.scenario.encode())])
@@ -202,6 +218,11 @@ K_T = (d["mut_n_trunc"].sum() / d["wsites_trunc"].sum()) / base
 supply = np.exp(log_supply)
 supply = supply / np.average(supply, weights=d["wsites_syn"].to_numpy())
 log_supply = np.log(supply)
+if P["SD_NOISE"] > 0:   # NOTE (02/12/2026): unexplained bin-level supply, shared by all classes, own generator
+    rng_noise = np.random.default_rng([a.rep, zlib.crc32(a.scenario.encode()), 99])
+    noise = rng_noise.normal(0.0, P["SD_NOISE"], n)
+    noise = np.exp(noise) / np.average(np.exp(noise), weights=d["wsites_syn"].to_numpy())
+    log_supply = log_supply + np.log(noise)
 mu_syn = d["wsites_syn"].to_numpy() * base * np.exp(log_supply)
 mu_mis = d["wsites_mis"].to_numpy() * base * K * np.exp(log_supply + P["GAMMA_C"] * Z[C_feat]) * local_C * selection
 mu_trunc = d["wsites_trunc"].to_numpy() * base * K_T * np.exp(log_supply)
@@ -252,7 +273,7 @@ for f in FEATS + list(synth):
 T = pd.DataFrame(rows)
 T.to_csv(f"{a.out_dir}/truth.tsv", sep="\t", index=False)
 
-summ = dict(scenario=a.scenario, rep=a.rep, n_bins=n, n_genes=int(n_genes), **P,
+summ = dict(scenario=a.scenario, rep=a.rep, overrides=" ".join(a.set), n_bins=n, n_genes=int(n_genes), **P,
             O_feats=",".join(O_feats), S_broad=S_broad, S_neg=S_neg, C=C_feat,
             n_broad_driver_genes=len(broad_drivers), n_neg_genes=len(top_neg), n_rare_genes=len(rare_genes),
             n_free_genes=len(free_genes), tied_share_at_cut_broad=tied_broad, tied_share_at_cut_neg=tied_neg,
@@ -262,8 +283,9 @@ summ = dict(scenario=a.scenario, rep=a.rep, n_bins=n, n_genes=int(n_genes), **P,
             real_syn_zero_share=float((d["mut_n_syn"] == 0).mean()), sim_syn_zero_share=float((y_syn == 0).mean()),
             real_syn_var_mean=float(d["mut_n_syn"].var() / d["mut_n_syn"].mean()),
             sim_syn_var_mean=float(y_syn.var() / y_syn.mean()),
-            oe_positive_selection_bins=float(y_mis[selection > 1].sum() / (mu_mis[selection > 1] /
-                                                                         selection[selection > 1]).sum()))
+            oe_positive_selection_bins=(float(y_mis[selection > 1].sum() / (mu_mis[selection > 1] /
+                                                                          selection[selection > 1]).sum())
+                                        if (selection > 1).any() else np.nan))   # no_sel: no selected bins
 pd.DataFrame([summ]).to_csv(f"{a.out_dir}/world.tsv", sep="\t", index=False)
 log(f"  roles: O {O_feats}, S_broad {S_broad} ({len(broad_drivers)} driver genes of {len(top_broad)} top-decile), "
     f"S_neg {S_neg} ({len(top_neg)} genes x{P['M_NEG']}; genes tied at the decile cut: broad {tied_broad:.1%}, neg "
