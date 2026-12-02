@@ -115,7 +115,13 @@ for kv in a.set:
     k_, v_ = parse_kv(kv, "--set"); P[k_] = v_
 # NOTE (02/12/2026): seed = (replicate, stable hash of the scenario name), so adding scenarios never changes the worlds
 # of the others (a position in a list would)
-rng = np.random.default_rng([a.rep, zlib.crc32(a.scenario.encode())])
+# NOTE (02/12/2026, Gab: pairing): every scenario of the study uses the SAME seed for a given replicate, so replicate r
+# draws the same real features as O / S_broad / S_neg / C, the same supply coefficients and noise in every scenario,
+# and a scenario differs from the baseline only in the factor it changes (the random draw of the roles alone moved the
+# background deviance by ~0.06 between replicates in the calibration). toy_match keeps its own seed (its 10 worlds
+# were already run and stay valid).
+SEED_KEY = zlib.crc32(a.scenario.encode()) if a.scenario == "toy_match" else zlib.crc32(b"paired")
+rng = np.random.default_rng([a.rep, SEED_KEY])
 os.makedirs(a.out_dir, exist_ok=True)
 def log(msg): print(msg, flush=True)
 
@@ -244,7 +250,7 @@ supply = np.exp(log_supply)
 supply = supply / np.average(supply, weights=d["wsites_syn"].to_numpy())
 log_supply = np.log(supply)
 if P["SD_NOISE"] > 0:   # NOTE (02/12/2026): unexplained bin-level supply, shared by all classes, own generator
-    rng_noise = np.random.default_rng([a.rep, zlib.crc32(a.scenario.encode()), 99])
+    rng_noise = np.random.default_rng([a.rep, SEED_KEY, 99])   # paired too
     noise = rng_noise.normal(0.0, P["SD_NOISE"], n)
     noise = np.exp(noise) / np.average(np.exp(noise), weights=d["wsites_syn"].to_numpy())
     log_supply = log_supply + np.log(noise)
