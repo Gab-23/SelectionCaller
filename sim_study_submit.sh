@@ -24,10 +24,19 @@ N_PARTS=${N_PARTS:-4}
 PARTITION=${PARTITION:-medium}
 CONFIRM=${CONFIRM:-0}
 FORCE=${FORCE:-0}
+UNCHAINED_ONLY=${UNCHAINED_ONLY:-0}   # NOTE (02/12/2026): 1 = only the unchained fit, for worlds generated before it existed
 # LUAD-like baseline: every scenario; BRCA-like (sparse): the 6 scenarios agreed as most informative (rarity, C size,
 # collinear copy, weak supply) - override with SCENARIOS="..." (applies to every cohort)
-SCEN_LUAD="baseline rare_n5 rare_n60 rare_m2 rare_m8 broad_q03 broad_q30 broad_m2 broad_m6 C0 C_strong Clocal_strong copy_r07 copy_r095 neg_off neg_strong supply_weak supply_strong no_sel no_sel_C0"   # NOTE (02/12/2026): + no-selection worlds
+# NOTE (02/12/2026): scenario levels RELATIVE to the calibrated cohort base (see sim_semisynthetic_dataset.py), and the
+# no-selection worlds; toy_match (absolute, comparison with the toy run) is run only when named in SCENARIOS
+SCEN_LUAD="baseline rare_n5 rare_n30 rare_m2 rare_m6 broad_qlow broad_qhigh broad_mlow broad_mhigh C0 C_strong Clocal_strong copy_r07 copy_r095 neg_off neg_strong supply_weak supply_strong no_sel no_sel_C0"
 SCEN_BRCA="baseline rare_n5 rare_m2 C_strong copy_r095 supply_weak no_sel"
+# NOTE (02/12/2026): calibrated cohort baselines (calibration grid, analyses/v4/sim_calibration, rule fixed before
+# reading it: background deviance on synonymous closest to the real one, variance / mean as tie-break):
+#   LUAD SD_LOG_SUPPLY 0.45, SD_NOISE 0.5 (real 0.213 -> sim 0.213); BRCA 0.15, 0.3 (real 0.032 -> sim 0.013, between
+#   grid rows); selection from the real missense driver bins (LUAD 0.40% obs/exp 2.2, BRCA 0.47% obs/exp 3.8)
+declare -A BASE=([LUAD]="--base_set SD_LOG_SUPPLY=0.45 --base_set SD_NOISE=0.5 --base_set Q_BROAD=0.02 --base_set M_BROAD=2.5 --base_set N_RARE=10 --base_set M_RARE=3 --base_set FREE_FRAC=0.001 --base_set M_FREE=2.5" \
+                 [BRCA]="--base_set SD_LOG_SUPPLY=0.15 --base_set SD_NOISE=0.3 --base_set Q_BROAD=0.02 --base_set M_BROAD=4 --base_set N_RARE=10 --base_set M_RARE=4 --base_set FREE_FRAC=0.001 --base_set M_FREE=4")
 
 ROOT=/hpcnfs/scratch/MS/ieo7429/SelectionCaller
 ENV="source ~/miniforge3/etc/profile.d/conda.sh && conda activate ${ROOT}/.snakemake/conda/56a4e7b4dc24521ebcee3d03f716b893_ && export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1"
@@ -59,6 +68,16 @@ for C in ${COHORTS}; do
     for S in ${scen}; do
         for R in ${REPS}; do
             OUT=analyses/v4/sim_study/${C}/${S}/rep${R}
+            if [[ "${UNCHAINED_ONLY}" == "1" ]]; then   # existing worlds only, no generation / test jobs
+                if [[ -f "${OUT}/sim_dataset.tsv" && ! -f "${OUT}/unchained_importance.tsv" ]]; then
+                    submit -p "${PARTITION}" -c 30 --mem=16G --time=02:00:00 -J "sim_${C}_${S}_r${R}_unch" \
+                        -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30" >/dev/null
+                    n_worlds=$(( n_worlds + 1 )); n_jobs=$(( n_jobs + 1 ))
+                else
+                    n_skipped=$(( n_skipped + 1 ))
+                fi
+                continue
+            fi
             if [[ -f "${OUT}/pilot/chained_identity.tsv" && "${FORCE}" != "1" ]]; then
                 n_skipped=$(( n_skipped + 1 )); continue
             fi
@@ -70,7 +89,10 @@ for C in ${COHORTS}; do
             [[ "${CONFIRM}" == "1" ]] && mkdir -p "${OUT}/logs" "${OUT}/pilot"   # folders only on a real submission
             TAG=sim_${C}_${S}_r${R}
             gen=$(submit -p "${PARTITION}" -c 4 --mem=16G --time=01:00:00 -J "${TAG}_gen" -o "${OUT}/logs/gen.out" --wrap \
-                "${ENV} && python sim_semisynthetic_dataset.py --dataset data/feature_matrix/${DS[$C]} --exposure_file analyses/v4/${C}/20000bp/context_weighted_sites_pooled/bin_weighted_sites.tsv --scenario ${S} --rep ${R} --out_dir ${OUT}")
+                "${ENV} && python sim_semisynthetic_dataset.py --dataset data/feature_matrix/${DS[$C]} --exposure_file analyses/v4/${C}/20000bp/context_weighted_sites_pooled/bin_weighted_sites.tsv --scenario ${S} --rep ${R} ${BASE[$C]} --out_dir ${OUT}")
+            # NOTE (02/12/2026, Gab): unchained reference model (one model on missense, no synonymous background)
+            submit -p "${PARTITION}" -c 30 --mem=16G --time=02:00:00 --dependency=afterok:${gen} -J "${TAG}_unch" \
+                -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30" >/dev/null
             parts=""
             for (( k = 0; k < N_PARTS; k++ )); do
                 s0=$(( k * PART_SIZE )); s1=$(( s0 + PART_SIZE ))
@@ -84,9 +106,9 @@ for C in ${COHORTS}; do
                 "${ENV} && python pilot_interaction_identity.py --dataset ${OUT}/sim_dataset.tsv ${PILOT_ARGS} --null_parts_dir ${OUT}/pilot --n_jobs 60 --out_dir ${OUT}/pilot" > /tmp/sim_merge_id.$$
             [[ "${CONFIRM}" == "1" ]] && echo "gen ${gen} parts ${parts#:} merge $(cat /tmp/sim_merge_id.$$) $(date)" > "${OUT}/logs/submitted.txt"
             rm -f /tmp/sim_merge_id.$$
-            n_worlds=$(( n_worlds + 1 )); n_jobs=$(( n_jobs + N_PARTS + 2 ))
+            n_worlds=$(( n_worlds + 1 )); n_jobs=$(( n_jobs + N_PARTS + 3 ))
         done
     done
 done
-echo "worlds: ${n_worlds} to run (${n_skipped} already done or already submitted, skipped); jobs: ${n_jobs} (1 generate + ${N_PARTS} null parts + 1 merge per world)"
+echo "worlds: ${n_worlds} to run (${n_skipped} already done or already submitted, skipped); jobs: ${n_jobs} (1 generate + 1 unchained + ${N_PARTS} null parts + 1 merge per world)"
 [[ "${CONFIRM}" == "1" ]] || echo "dry run only: nothing submitted (CONFIRM=1 to submit)"

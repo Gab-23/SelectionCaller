@@ -51,22 +51,31 @@ BASELINE = dict(N_O=4, SD_LOG_SUPPLY=0.5, Q_BROAD=0.1, M_BROAD=3.0, M_NEG=0.7, G
 # own random generator, so SD_NOISE = 0 leaves every world exactly as before. BASELINE values are provisional until the
 # calibration grid (sim_calibrate_submit.sh) is read.
 # one factor at a time from the baseline (fixed before any run)
+# NOTE (02/12/2026, Gab: "make them relative"): after the calibration the baseline differs by cohort (passed with
+# --base_set by the launcher), so the scenario levels are RELATIVE to it where an absolute value would change meaning:
+#   ("mul", f)  value = f x the calibrated base value          ("pow", e)  value = base value ** e (an effect on the
+#   log scale: x2.5 ** 0.5 = x1.58 weaker, ** 1.6 = x4.3 stronger)
+# Absolute where the level is a count or a fixed effect: rare genes (5 / 30, base 10), rare effect (x2 / x6), C and
+# local C, collinear copy, negative selection, no selection. toy_match stays absolute (comparison with the toy run).
+MUL = lambda f: ("mul", f)
+POW = lambda e: ("pow", e)
 SCENARIOS = {"baseline": {},
-             "rare_n5": dict(N_RARE=5), "rare_n60": dict(N_RARE=60),
-             "rare_m2": dict(M_RARE=2.0), "rare_m8": dict(M_RARE=8.0),
-             "broad_q03": dict(Q_BROAD=0.03), "broad_q30": dict(Q_BROAD=0.3),
-             "broad_m2": dict(M_BROAD=2.0), "broad_m6": dict(M_BROAD=6.0),
+             "rare_n5": dict(N_RARE=5), "rare_n30": dict(N_RARE=30),
+             "rare_m2": dict(M_RARE=2.0), "rare_m6": dict(M_RARE=6.0),
+             "broad_qlow": dict(Q_BROAD=MUL(0.5)), "broad_qhigh": dict(Q_BROAD=MUL(2.5)),
+             "broad_mlow": dict(M_BROAD=POW(0.5)), "broad_mhigh": dict(M_BROAD=POW(1.6)),
              "C0": dict(GAMMA_C=0.0, GAMMA_LOCAL=0.0), "C_strong": dict(GAMMA_C=0.3),
              "Clocal_strong": dict(GAMMA_LOCAL=1.0),
              "copy_r07": dict(COPY_R=0.7), "copy_r095": dict(COPY_R=0.95),
              "neg_off": dict(M_NEG=1.0), "neg_strong": dict(M_NEG=0.5),
-             "supply_weak": dict(SD_LOG_SUPPLY=0.25), "supply_strong": dict(SD_LOG_SUPPLY=0.8),
+             "supply_weak": dict(SD_LOG_SUPPLY=MUL(0.5)), "supply_strong": dict(SD_LOG_SUPPLY=MUL(1.6)),
              # NOTE (02/12/2026, Gab): calibration run with the effect sizes of the first (toy) simulation,
              # sim_planted_roles_dataset.py, so the two can be compared: 3 O (log-supply sd 0.71 = sqrt(0.5^2 + 0.4^2 +
              # 0.3^2)), broad S x4 in 30% of the high genes, rare S 20 genes x4, free drivers 1% x4, C gamma 0.3, no
              # negative S, no local C, no synthetic copy (the real features carry their own collinearity)
              "toy_match": dict(N_O=3, SD_LOG_SUPPLY=0.71, Q_BROAD=0.3, M_BROAD=4.0, M_NEG=1.0, GAMMA_C=0.3,
-                               N_RARE=20, M_RARE=4.0, GAMMA_LOCAL=0.0, COPY_R=0.0, FREE_FRAC=0.01, M_FREE=4.0),
+                               N_RARE=20, M_RARE=4.0, GAMMA_LOCAL=0.0, COPY_R=0.0, FREE_FRAC=0.01, M_FREE=4.0,
+                               SD_NOISE=0.0),   # NOTE (02/12/2026): explicit, so a cohort --base_set never leaks in
              # NOTE (02/12/2026, Gab): NO selection of any kind (broad, rare, negative, free drivers all off; their
              # features become "none (inactive ...)"): does the test call S when there is nothing? C on / C off
              "no_sel": dict(M_BROAD=1.0, M_RARE=1.0, M_NEG=1.0, M_FREE=1.0),
@@ -81,13 +90,29 @@ p_.add_argument("--rep", type=int, required=True, help="replicate: seed of the r
 p_.add_argument("--out_dir", required=True)
 p_.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                 help="NOTE (02/12/2026): override a parameter on top of the scenario (calibration grid), repeatable")
+p_.add_argument("--base_set", action="append", default=[], metavar="KEY=VALUE",
+                help="NOTE (02/12/2026): calibrated cohort baseline, applied BEFORE the scenario (relative levels act on it)")
 a = p_.parse_args()
-P = dict(BASELINE, **SCENARIOS[a.scenario])
-for kv in a.set:
+
+
+def parse_kv(kv, flag):
     key, _, val = kv.partition("=")
     if key not in BASELINE:
-        sys.exit(f"ERROR: --set {kv}: unknown parameter {key} (known: {sorted(BASELINE)})")
-    P[key] = type(BASELINE[key])(float(val)) if isinstance(BASELINE[key], (int, float)) else val
+        sys.exit(f"ERROR: {flag} {kv}: unknown parameter {key} (known: {sorted(BASELINE)})")
+    return key, type(BASELINE[key])(float(val))
+
+
+# order: defaults < calibrated cohort base (--base_set) < scenario (relative levels resolved on the base) < --set
+P = dict(BASELINE)
+for kv in a.base_set:
+    k_, v_ = parse_kv(kv, "--base_set"); P[k_] = v_
+for k_, v_ in SCENARIOS[a.scenario].items():
+    if isinstance(v_, tuple):
+        P[k_] = P[k_] * v_[1] if v_[0] == "mul" else P[k_] ** v_[1]
+    else:
+        P[k_] = v_
+for kv in a.set:
+    k_, v_ = parse_kv(kv, "--set"); P[k_] = v_
 # NOTE (02/12/2026): seed = (replicate, stable hash of the scenario name), so adding scenarios never changes the worlds
 # of the others (a position in a list would)
 rng = np.random.default_rng([a.rep, zlib.crc32(a.scenario.encode())])
@@ -273,7 +298,8 @@ for f in FEATS + list(synth):
 T = pd.DataFrame(rows)
 T.to_csv(f"{a.out_dir}/truth.tsv", sep="\t", index=False)
 
-summ = dict(scenario=a.scenario, rep=a.rep, overrides=" ".join(a.set), n_bins=n, n_genes=int(n_genes), **P,
+summ = dict(scenario=a.scenario, rep=a.rep, base_set=" ".join(a.base_set), overrides=" ".join(a.set), n_bins=n,
+            n_genes=int(n_genes), **P,
             O_feats=",".join(O_feats), S_broad=S_broad, S_neg=S_neg, C=C_feat,
             n_broad_driver_genes=len(broad_drivers), n_neg_genes=len(top_neg), n_rare_genes=len(rare_genes),
             n_free_genes=len(free_genes), tied_share_at_cut_broad=tied_broad, tied_share_at_cut_neg=tied_neg,
