@@ -27,7 +27,13 @@ N_PARTS=${N_PARTS:-4}
 PARTITION=${PARTITION:-short}   # NOTE (02/12/2026): short (8 h limit, served before medium on the same nodes)
 CONFIRM=${CONFIRM:-0}
 FORCE=${FORCE:-0}
-UNCHAINED_ONLY=${UNCHAINED_ONLY:-0}   # NOTE (02/12/2026): 1 = only the unchained fit, for worlds generated before it existed
+UNCHAINED_ONLY=${UNCHAINED_ONLY:-0}
+# NOTE (02/12/2026, Gab: local statistics): OUT_ROOT = folder under analyses/v4 (default sim_study; use another one so
+# the existing worlds are never touched); LOCAL_STATS=1 adds --local_stats to the pilot (chained_identity_local.tsv);
+# NO_UNCHAINED=1 skips the unchained fit
+OUT_ROOT=${OUT_ROOT:-sim_study}
+LOCAL_STATS=${LOCAL_STATS:-0}
+NO_UNCHAINED=${NO_UNCHAINED:-0}   # NOTE (02/12/2026): 1 = only the unchained fit, for worlds generated before it existed
 # LUAD-like baseline: every scenario; BRCA-like (sparse): the 6 scenarios agreed as most informative (rarity, C size,
 # collinear copy, weak supply) - override with SCENARIOS="..." (applies to every cohort)
 # NOTE (02/12/2026): scenario levels RELATIVE to the calibrated cohort base (see sim_semisynthetic_dataset.py), and the
@@ -70,11 +76,12 @@ for C in ${COHORTS}; do
     if [[ -n "${SCENARIOS:-}" ]]; then scen="${SCENARIOS}"; elif [[ "${C}" == "LUAD" ]]; then scen="${SCEN_LUAD}"; else scen="${SCEN_BRCA}"; fi
     for S in ${scen}; do
         for R in ${REPS}; do
-            OUT=analyses/v4/sim_study/${C}/${S}/rep${R}
+            OUT=analyses/v4/${OUT_ROOT}/${C}/${S}/rep${R}
             # NOTE (02/12/2026): the truncating-like scenario has its selection on truncating counts (set before the
             # UNCHAINED_ONLY branch, which uses it too)
             if [[ "${S}" == trunc_like* ]]; then CONTRAST=mut_trunc; else CONTRAST=mut_mis; fi
             PILOT_ARGS="${PILOT_ARGS_BASE} --contrasts ${CONTRAST}"
+            [[ "${LOCAL_STATS}" == "1" ]] && PILOT_ARGS="${PILOT_ARGS} --local_stats"
             if [[ "${UNCHAINED_ONLY}" == "1" ]]; then   # existing worlds only, no generation / test jobs
                 if [[ -f "${OUT}/sim_dataset.tsv" && ! -f "${OUT}/unchained_importance.tsv" ]]; then
                     submit -p "${PARTITION}" -c 30 --mem=16G --time=01:00:00 -J "sim_${C}_${S}_r${R}_unch" \
@@ -98,8 +105,10 @@ for C in ${COHORTS}; do
             gen=$(submit -p "${PARTITION}" -c 4 --mem=16G --time=00:10:00 -J "${TAG}_gen" -o "${OUT}/logs/gen.out" --wrap \
                 "${ENV} && python sim_semisynthetic_dataset.py --dataset data/feature_matrix/${DS[$C]} --exposure_file analyses/v4/${C}/20000bp/context_weighted_sites_pooled/bin_weighted_sites.tsv --scenario ${S} --rep ${R} ${BASE[$C]} --out_dir ${OUT}")
             # NOTE (02/12/2026, Gab): unchained reference model (one model on missense, no synonymous background)
-            submit -p "${PARTITION}" -c 30 --mem=16G --time=01:00:00 --dependency=afterok:${gen} -J "${TAG}_unch" \
-                -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30 --contrast ${CONTRAST}" >/dev/null
+            if [[ "${NO_UNCHAINED}" != "1" ]]; then
+                submit -p "${PARTITION}" -c 30 --mem=16G --time=01:00:00 --dependency=afterok:${gen} -J "${TAG}_unch" \
+                    -o "${OUT}/logs/unchained.out" --wrap "${ENV} && python sim_unchained_fit.py --world_dir ${OUT} --n_jobs 30 --contrast ${CONTRAST}" >/dev/null
+            fi
             parts=""
             for (( k = 0; k < N_PARTS; k++ )); do
                 s0=$(( k * PART_SIZE )); s1=$(( s0 + PART_SIZE ))
@@ -113,7 +122,7 @@ for C in ${COHORTS}; do
                 "${ENV} && python pilot_interaction_identity.py --dataset ${OUT}/sim_dataset.tsv ${PILOT_ARGS} --null_parts_dir ${OUT}/pilot --n_jobs 60 --out_dir ${OUT}/pilot" > /tmp/sim_merge_id.$$
             [[ "${CONFIRM}" == "1" ]] && echo "gen ${gen} parts ${parts#:} merge $(cat /tmp/sim_merge_id.$$) $(date)" > "${OUT}/logs/submitted.txt"
             rm -f /tmp/sim_merge_id.$$
-            n_worlds=$(( n_worlds + 1 )); n_jobs=$(( n_jobs + N_PARTS + 3 ))
+            n_worlds=$(( n_worlds + 1 )); n_jobs=$(( n_jobs + N_PARTS + 2 + (NO_UNCHAINED == 1 ? 0 : 1) ))
         done
     done
 done

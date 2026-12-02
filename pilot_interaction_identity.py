@@ -108,6 +108,20 @@ NOTE (01/12/2026, Gab: the max of all shadows is too strict, the strongest shado
                              as the observed one), so their cost grows with the number of columns.
   Memory (both modes, results unchanged): each null rerun is summarised as soon as it is fitted (its per-bin SHAP is
   dropped at once instead of after the whole slice).
+NOTE (02/12/2026, Gab: local action of a feature): --local_stats adds LOCAL summaries of the selection importance, so
+  a feature acting strongly in few bins is not diluted by the genome-wide mean |SHAP|. Defaults unchanged (without the
+  option every output is byte-identical). For every fit (observed seeds and null reruns), per column, from the held-out
+  SHAP of the selection model:
+    mean        mean |SHAP| over all bins (= imp_sel; built-in check: its p values must equal p_sel / p_sel_maxT)
+    top0.005, top0.01, top0.05   mean |SHAP| over the q share of bins where that column's |SHAP| is largest (primary
+                q = 0.01; 0.005 and 0.05 = sensitivity, fixed before any run)
+    excess      sum |SHAP| x w / sum w, w = max(observed - offset, 0) of the contrast class (where the background
+                under-predicts; the null reruns use their simulated counts, so the test stays valid)
+    gene_top0.01  mean |SHAP| per gene unit (runs of bins with gaps <= 2 bins), then the mean of the top 1% of units
+    max         maximum |SHAP| (reference only: one bin decides it)
+  Each statistic gets the same null treatment as imp_sel (empirical p, BH and Westfall-Young max-T over the real
+  features), written to chained_identity_local.tsv (contrast, feature, shadow, stat, obs, null_mean, null_sd, p,
+  p_bh, p_maxT). No shadow bar is applied there. Parts / merge carry the local null values (kind loc_<stat>).
 Usage (cluster, pilot env, from the root of the repository)
   python pilot_interaction_identity.py --dataset data/feature_matrix/<1 Mb dataset> --gene_na_to_zero \
       --labels config/predictor_identity_labels.tsv --block_bins 2 --max_buffer_bins 2 --out_dir <dir>
@@ -165,6 +179,8 @@ p.add_argument("--shadow_mode", choices=["max", "per_feature"], default="max",
 p.add_argument("--n_shadows", type=int, default=10, help="NOTE (01/12/2026): copies per feature with per_feature")
 p.add_argument("--used_frac_folds", type=float, default=0.5,
                help="NOTE (01/12/2026): per_feature: fraction of folds the feature must win (pilot --used_frac_chroms)")
+p.add_argument("--local_stats", action="store_true",
+               help="NOTE (02/12/2026): local summaries of the selection importance -> chained_identity_local.tsv")
 a = p.parse_args()
 if a.shadow_mode == "per_feature" and a.n_shadows < 1:
     sys.exit(f"ERROR: --n_shadows {a.n_shadows}: at least 1 copy per feature is needed")
@@ -185,6 +201,9 @@ PART_SETTINGS = dict(dataset=os.path.basename(a.dataset), exposure_file=os.path.
                      n_null=a.n_null, random_seed=a.random_seed, rng_per_contrast=a.rng_per_contrast,
                      gene_na_to_zero=a.gene_na_to_zero, min_exonic_bp=a.min_exonic_bp, driver_check=a.driver_check,
                      shadow_mode=a.shadow_mode, n_shadows=a.n_shadows)   # NOTE (01/12/2026): shadows change the nulls
+if a.local_stats:   # NOTE (02/12/2026): only when on, so the settings of runs without it stay as before
+    PART_SETTINGS["local_stats"] = True
+LOCAL_STATS = ["mean", "top0.005", "top0.01", "top0.05", "excess", "gene_top0.01", "max"]   # NOTE (02/12/2026)
 t0 = time.time()
 def log(msg): print(f"[{time.time() - t0:.0f}s] {msg}", flush=True)
 
@@ -256,10 +275,13 @@ def write_null_part(out_dir, contrast, null_range, summaries, names):
     of feature `key`; 'auc_<score>' = null driver AUC of group `key`), value; plus the run settings in a side file."""
     rows = []
     for r in sorted(summaries):
-        imp, auc = summaries[r]
+        imp, auc = summaries[r][:2]
         rows += [dict(null_rep=r, kind="imp", key=name, value=imp[j]) for j, name in enumerate(names)]
         for score, per_group in auc.items():
             rows += [dict(null_rep=r, kind=f"auc_{score}", key=g, value=v) for g, v in per_group.items()]
+        if len(summaries[r]) == 3:   # NOTE (02/12/2026): local statistics (--local_stats)
+            for stat, vals in summaries[r][2].items():
+                rows += [dict(null_rep=r, kind=f"loc_{stat}", key=name, value=vals[j]) for j, name in enumerate(names)]
     stem = f"{out_dir}/null_part_{contrast}_{null_range[0]}_{null_range[1]}"
     pd.DataFrame(rows).to_csv(f"{stem}.tsv", sep="\t", index=False)
     pd.DataFrame([dict(contrast=contrast, start=null_range[0], end=null_range[1], **PART_SETTINGS)]).to_csv(
@@ -280,6 +302,9 @@ def read_null_parts(parts_dir, contrast, names):
     for f in files:
         S = pd.read_csv(f, sep="\t", dtype=str, keep_default_na=False).iloc[0]
         for key, val in PART_SETTINGS.items():
+            if key not in S.index:   # NOTE (02/12/2026): e.g. parts run without --local_stats merged into a run with it
+                sys.exit(f"ERROR: {f}: setting {key} missing (parts run with different options, e.g. without "
+                         f"--local_stats); rerun the parts with the same arguments as the merge")
             if str(S[key]) != str(val):
                 sys.exit(f"ERROR: {f}: setting {key} = {S[key]!r} but this merge run has {val!r}: parts of a different "
                          f"run; rerun the parts with the same arguments")
@@ -289,8 +314,11 @@ def read_null_parts(parts_dir, contrast, names):
             I = G[G["kind"] == "imp"].set_index("key")["value"]
             if list(I.index) != list(names):
                 sys.exit(f"ERROR: {f}: feature names of rerun {r} differ from this run (different dataset / options?)")
-            auc = {kind[4:]: dict(zip(H["key"], H["value"])) for kind, H in G[G["kind"] != "imp"].groupby("kind")}
-            summaries[int(r)] = (I.to_numpy(float), auc)
+            is_auc = G["kind"].str.startswith("auc_")   # NOTE (02/12/2026): loc_* rows are not AUCs
+            auc = {kind[4:]: dict(zip(H["key"], H["value"])) for kind, H in G[is_auc].groupby("kind")}
+            loc = {kind[4:]: H.set_index("key")["value"].reindex(names).to_numpy(float)
+                   for kind, H in G[G["kind"].str.startswith("loc_")].groupby("kind")}
+            summaries[int(r)] = (I.to_numpy(float), auc, loc) if loc else (I.to_numpy(float), auc)
     expected = list(range(PART_SETTINGS["n_null"]))
     if sorted(covered) != expected or sorted(summaries) != expected:
         missing = sorted(set(expected) - set(covered)); dup = len(covered) - len(set(covered))
@@ -338,6 +366,7 @@ def fit_poisson(X, y, log_offset, seed, nthread=None):
 
 rng = np.random.default_rng(a.random_seed)
 result_rows, null_rows, fit_rows = [], [], []
+local_rows = []   # NOTE (02/12/2026): --local_stats
 check_rows, mult_tabs = [], []   # NOTE (30/11/2026): driver_check
 CONTRAST_CODE = {"mut_mis": 1, "mut_trunc": 2}   # NOTE (30/11/2026): fixed codes for --rng_per_contrast
 for contrast in a.contrasts:
@@ -352,6 +381,12 @@ for contrast in a.contrasts:
         f"sites of one of the two classes or NA count); {len(d)} bins")
     n_bins = len(d)
     chroms = d["chr"].to_numpy()
+    if a.local_stats:   # NOTE (02/12/2026): gene units for gene_top0.01 (runs of bins with gaps <= 2 bins)
+        idx_ = d["idx"].to_numpy()
+        gene_unit = np.zeros(n_bins, int)
+        for i_ in range(1, n_bins):
+            gene_unit[i_] = gene_unit[i_ - 1] + int(chroms[i_] != chroms[i_ - 1] or idx_[i_] - idx_[i_ - 1] > 2)
+        n_units = gene_unit.max() + 1
 
     # shadow features: one per feature, circularly shifted within each chromosome
     # NOTE (01/12/2026): with --shadow_mode per_feature, --n_shadows copies of every feature (copy by copy, each with
@@ -444,7 +479,21 @@ for contrast in a.contrasts:
                        dev_expl_bg_offset_on_contrast=1 - deviance_poisson(y_con, pred_off) / deviance_poisson(y_con, const_con),
                        dev_expl_sel_on_top=1 - deviance_poisson(y_con, pred_con) / deviance_poisson(y_con, pred_off))
             out = out + (fit, imp_bg_fold, imp_sel_fold)   # NOTE (01/12/2026): per-fold importances
+        if a.local_stats:   # NOTE (02/12/2026): local summaries, LAST element of the tuple (see header)
+            out = out + (local_summaries(np.abs(shap_sel), y_con, pred_off),)
         return out
+
+    def local_summaries(abs_phi, y_con, pred_off):
+        """NOTE (02/12/2026): local summaries of |SHAP| (n_bins x k) per column; see the header."""
+        res = {"mean": abs_phi.mean(axis=0), "max": abs_phi.max(axis=0)}
+        srt = -np.sort(-abs_phi, axis=0)                  # each column sorted, largest first
+        for q in (0.005, 0.01, 0.05):
+            res[f"top{q}"] = srt[:max(1, int(np.ceil(q * n_bins)))].mean(axis=0)
+        w = np.maximum(y_con - pred_off, 0.0)
+        res["excess"] = (abs_phi * w[:, None]).sum(axis=0) / w.sum() if w.sum() > 0 else res["mean"]
+        unit_mean = pd.DataFrame(abs_phi).groupby(gene_unit).mean().to_numpy()   # units x k
+        res["gene_top0.01"] = (-np.sort(-unit_mean, axis=0))[:max(1, int(np.ceil(0.01 * n_units)))].mean(axis=0)
+        return res
 
     # observed data, every seed
     imp_bg_s, imp_sel_s, shap_sum = [], [], np.zeros((n_bins, k))
@@ -452,9 +501,12 @@ for contrast in a.contrasts:
     log_mult_sum, bg_lograte_sum = np.zeros(n_bins), np.zeros(n_bins)   # NOTE (30/11/2026)
     # NOTE (01/12/2026): parts mode skips the observed fit (it uses no random draws, so the shadows and the simulated
     # counts are the same as in a full run)
+    local_obs_s = []   # NOTE (02/12/2026): local summaries per seed (--local_stats)
     for seed in (a.seeds if a.null_range is None else []):
-        imp_bg, imp_sel, shap_sel, log_mult, bg_lograte, fit, imp_bg_fold, imp_sel_fold = chained(
-            y_syn_obs, y_con_obs, seed, want_fit=True)
+        res_ = chained(y_syn_obs, y_con_obs, seed, want_fit=True)
+        imp_bg, imp_sel, shap_sel, log_mult, bg_lograte, fit, imp_bg_fold, imp_sel_fold = res_[:8]
+        if a.local_stats:
+            local_obs_s.append(res_[8])
         imp_bg_s.append(imp_bg); imp_sel_s.append(imp_sel); shap_sum += shap_sel
         imp_bg_fold_s.append(imp_bg_fold); imp_sel_fold_s.append(imp_sel_fold)
         log_mult_sum += log_mult; bg_lograte_sum += bg_lograte
@@ -510,6 +562,8 @@ for contrast in a.contrasts:
                                            for g, f in flags.items() if f.sum() >= 10}
             auc["background_lograte"] = {g: roc_auc_score(f.astype(int), np.mean([run[4] for run in runs], axis=0))
                                          for g, f in flags.items() if f.sum() >= 10}
+        if a.local_stats:   # NOTE (02/12/2026): local summaries, mean over the null seeds
+            return imp, auc, {st: np.mean([run[-1][st] for run in runs], axis=0) for st in LOCAL_STATS}
         return imp, auc
 
     if a.null_parts_dir is not None:
@@ -534,8 +588,14 @@ for contrast in a.contrasts:
         # NOTE (01/12/2026): PARTS mode: write this slice of the null and go to the next contrast
         write_null_part(a.out_dir, contrast, a.null_range, summaries, names)
         continue
+    local_null = {st: [] for st in LOCAL_STATS}   # NOTE (02/12/2026)
     for r in range(a.n_null):
-        imp_sel_r, auc_r = summaries[r]
+        imp_sel_r, auc_r = summaries[r][:2]
+        if a.local_stats:
+            if len(summaries[r]) < 3:
+                sys.exit(f"ERROR: --local_stats but null rerun {r} has no local statistics (parts run without it?)")
+            for st in LOCAL_STATS:
+                local_null[st].append(summaries[r][2][st])
         imp_sel_null.append(imp_sel_r)
         if a.driver_check:   # NOTE (30/11/2026): AUC (group any) of the scores when no selection exists
             null_auc["selection_multiplier"].append(auc_r["selection_multiplier"])
@@ -624,6 +684,32 @@ for contrast in a.contrasts:
         if a.shadow_mode == "per_feature":   # NOTE (01/12/2026): fraction of folds won against its own copies
             row.update(frac_folds_bg=frac_bg[j], frac_folds_sel=frac_sel[j])
         result_rows.append(row)
+    if a.local_stats:   # NOTE (02/12/2026): the same null tests on every local summary (no shadow bar)
+        for st in LOCAL_STATS:
+            obs_st = np.mean([ls[st] for ls in local_obs_s], axis=0)
+            nul_st = np.array(local_null[st])
+            p_st = (1 + (nul_st >= obs_st).sum(axis=0)) / (1 + a.n_null)
+            mu_st, sd_st = nul_st.mean(axis=0), nul_st.std(axis=0, ddof=1)
+            sd_safe = np.where(sd_st > 0, sd_st, np.nan)
+            max_st = np.nanmax((nul_st[:, real_j] - mu_st[real_j]) / sd_safe[real_j], axis=1)
+            z_st = (obs_st - mu_st) / sd_safe
+            pmax_st = np.full(k, np.nan)
+            for j in real_j:
+                if np.isnan(z_st[j]):
+                    pmax_st[j] = 1.0 if obs_st[j] <= mu_st[j] else 1 / (1 + a.n_null)
+                else:
+                    pmax_st[j] = (1 + np.sum(max_st >= z_st[j])) / (1 + a.n_null)
+            pbh_st = np.full(k, np.nan)
+            order_st = real_j[np.argsort(p_st[real_j])]
+            ranked_st = p_st[order_st] * len(real_j) / np.arange(1, len(real_j) + 1)
+            pbh_st[order_st] = np.minimum(1.0, np.minimum.accumulate(ranked_st[::-1])[::-1])
+            for j, name in enumerate(names):
+                local_rows.append(dict(contrast=contrast, feature=name, shadow=bool(is_shadow[j]), stat=st,
+                                       obs=obs_st[j], null_mean=mu_st[j], null_sd=sd_st[j], p=p_st[j],
+                                       p_bh=pbh_st[j], p_maxT=pmax_st[j]))
+        loc_df = pd.DataFrame([r for r in local_rows if r["contrast"] == contrast and not r["shadow"]])
+        log(f"  {contrast}: local statistics, real features with max-T p < {a.alpha}: " + "; ".join(
+            f"{st} {int((loc_df.loc[loc_df['stat'] == st, 'p_maxT'] < a.alpha).sum())}" for st in LOCAL_STATS))
     R = pd.DataFrame([r for r in result_rows if r["contrast"] == contrast])
     real, shad = R[~R["shadow"]], R[R["shadow"]]
     log(f"  {contrast}: labels {real['label'].value_counts().to_dict()}; shadows with p_sel < {a.alpha}: "
@@ -642,6 +728,9 @@ if a.null_range is not None:   # NOTE (01/12/2026): parts mode writes only its n
 pd.DataFrame(result_rows).to_csv(f"{a.out_dir}/chained_identity.tsv", sep="\t", index=False)
 pd.DataFrame(null_rows).to_csv(f"{a.out_dir}/chained_null.tsv", sep="\t", index=False)
 pd.DataFrame(fit_rows).to_csv(f"{a.out_dir}/model_fit.tsv", sep="\t", index=False)
+if a.local_stats:   # NOTE (02/12/2026)
+    pd.DataFrame(local_rows).to_csv(f"{a.out_dir}/chained_identity_local.tsv", sep="\t", index=False)
+    log(f"written chained_identity_local.tsv in {a.out_dir}")
 if a.driver_check:   # NOTE (30/11/2026)
     pd.DataFrame(check_rows).to_csv(f"{a.out_dir}/driver_check.tsv", sep="\t", index=False)
     pd.concat(mult_tabs).to_csv(f"{a.out_dir}/selection_multiplier.tsv", sep="\t", index=False)
