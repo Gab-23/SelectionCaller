@@ -31,12 +31,37 @@ and seeds as the pilot.
    S_isolated vs control: empirical p = (1 + #control >= S_isolated) / (1 + n_random), per metric, one-sided.
    Controls use the seeds of --control_seeds (default the first seed) for speed; S_isolated is compared with its own
    value on the same seeds (column control_seeds of the output).
+NOTE (02/12/2026, Gab: "separate the whole ideas"): two ways of finding drivers, scored separately.
+  A. detection by EXCESS (background only, no selection model): expected count of the class = O-set background
+     offset (sites x background rate x class scale, out of fold). Score of a bin = -log10 of the Poisson upper-tail
+     mid-p of its OBSERVED count given the expected (P(Y > y) + 0.5 P(Y = y); mid-p breaks the ties of small counts).
+     Configs bg_O (O-set) and bg_all (all features, reference). Metrics: AUC / AP of the score on driver bins;
+     observed / expected (sum y / sum expected) in driver bins (OG, TSG, any) and in non-driver bins.
+     Output detection_excess.tsv.
+  B. MODELLED selection (selection layer on top of the background): the selection model predicts the excess from the
+     features. Columns added to comparison.tsv (computed on the predictions averaged over seeds):
+       auc_* / ap_over_base_*        (as before) ranking by the modelled multiplier f(x) (features only: the bin's
+                                     own count never enters)
+       resid_auc_* / resid_ap_*      excess LEFT after the selection model: same Poisson score with expected = the
+                                     selection prediction; if the layer models the drivers it should drop vs A
+       oe_resid_<g>                  observed / selection prediction in the bins of group g (1 = nothing left)
+       oe_offset_<g>                 observed / background offset in the bins of group g (excess before selection)
+       localdev_<g>                  deviance explained by the selection model over the offset IN the bins of group g
+                                     (g = OG, TSG, any, nondriver): positive = the layer explains the excess there
+       *_se                          SE by bootstrap over driver clusters (runs of driver bins on one chromosome with
+                                     gaps <= GENE_GAP_BINS, a proxy for genes: the dataset has no gene name per bin),
+                                     N_BOOT resamples; not computed for the control draws
+     New config sel_all: background O-set / selection all features (separates the background from the selection
+     features in the "full" row, which changes both).
+  Driver labels as before (dist.to.closest.OG / TSG == 0 = the bin overlaps the IntOGen transcript span of a cohort
+  driver; ambiguous-role drivers and other cancer types are in the negative class).
 Outputs (--out_dir)
   sweep.tsv         per candidate threshold: quantile, threshold, n_features, dev_expl per fold (mean over seeds), mean,
                     se, recovery (% of the full model), chosen
   tuned_labels.tsv  per real feature: imp_bg, imp_sel, p values, bg_sig_tuned, label_<correction> (O/S/both/none)
   comparison.tsv    per config (and correction): feature counts, deviance explained, driver AUC / AP
   control_null.tsv  per random draw: correction, draw, metrics
+  detection_excess.tsv  (02/12) part A, per background config
   settings.tsv      the arguments
 Usage (cluster, pilot env, repository root; same arguments as the pilot run, plus --run_dir):
   python tune_bg_threshold_identity.py --dataset data/feature_matrix/<20 kb dataset> --gene_na_to_zero \
@@ -48,6 +73,7 @@ import argparse, os, sys, time, threading
 import numpy as np, pandas as pd
 import xgboost as xgb
 from sklearn.metrics import roc_auc_score, average_precision_score
+from scipy.stats import poisson
 from joblib import Parallel, delayed
 
 sys.path.insert(0, os.getcwd())
@@ -219,6 +245,86 @@ def driver_metrics(log_mult):
     return out
 
 
+# NOTE (02/12/2026): helpers of parts A and B (excess detection, residual excess, local deviance, cluster bootstrap)
+GENE_GAP_BINS = 10   # driver bins closer than this (in bins, same chromosome) are one cluster (~ one gene)
+N_BOOT = 200
+
+
+def class_offset(bg_lograte):
+    """Out-of-fold expected count of the class from the background (same formula as selection(): class scale fitted
+    on the training bins of each fold)."""
+    expected = s_con * np.exp(bg_lograte)
+    off = np.full(n_bins, np.nan)
+    for tr, te in folds:
+        scale = np.log(max(y_con[tr].sum(), 1e-12) / expected[tr].sum())
+        off[te] = expected[te] * np.exp(scale)
+    return off
+
+
+def excess_score(y, mu):
+    """-log10 Poisson upper-tail mid-p of the observed count y given the expected mu (higher = more excess)."""
+    midp = poisson.sf(y, mu) + 0.5 * poisson.pmf(y, mu)
+    return -np.log10(np.clip(midp, 1e-300, None))
+
+
+def ranking_metrics(score, prefix):
+    out = {}
+    for g, f in flags.items():
+        if f.sum() < 10:
+            continue
+        out[f"{prefix}auc_{g}"] = roc_auc_score(f.astype(int), score)
+        out[f"{prefix}ap_over_base_{g}"] = average_precision_score(f.astype(int), score) / f.mean()
+    return out
+
+
+def driver_clusters(mask):
+    """Cluster id per bin of the mask: consecutive driver bins (genome order) on one chromosome, gap <= GENE_GAP_BINS."""
+    rows = np.where(mask)[0]
+    cid, ids, last_chr, last_idx = -1, np.full(len(rows), -1), None, None
+    idx = d["idx"].to_numpy()
+    for k, r in enumerate(rows):
+        if chroms[r] != last_chr or idx[r] - last_idx > GENE_GAP_BINS:
+            cid += 1
+        ids[k] = cid
+        last_chr, last_idx = chroms[r], idx[r]
+    return rows, ids
+
+
+CLUSTERS = {g: driver_clusters(f) for g, f in flags.items()}
+NONDRIVER = ~flags["any"]
+
+
+def local_dev(y, pc, po):
+    den = deviance_poisson(y, po)
+    return 1 - deviance_poisson(y, pc) / den if den > 0 else np.nan
+
+
+def group_metrics(pred_con, pred_off, boot, rng_boot):
+    """obs/exp (offset and residual) and local deviance explained per group; bootstrap SE over clusters if boot."""
+    out = {}
+    groups = {g: f for g, f in flags.items() if f.sum() >= 10}
+    for g, f in list(groups.items()) + [("nondriver", NONDRIVER)]:
+        y, pc, po = y_con[f], pred_con[f], pred_off[f]
+        out[f"oe_offset_{g}"] = y.sum() / po.sum()
+        out[f"oe_resid_{g}"] = y.sum() / pc.sum()
+        out[f"localdev_{g}"] = local_dev(y, pc, po)
+        out[f"n_bins_{g}"] = int(f.sum())
+        if boot and g != "nondriver":
+            rows, ids = CLUSTERS[g]
+            n_cl = ids.max() + 1
+            out[f"n_clusters_{g}"] = int(n_cl)
+            bs = {"oe_offset": [], "oe_resid": [], "localdev": []}
+            for _ in range(N_BOOT):
+                pick = rng_boot.integers(0, n_cl, n_cl)
+                rr = np.concatenate([rows[ids == c] for c in pick])
+                bs["oe_offset"].append(y_con[rr].sum() / pred_off[rr].sum())
+                bs["oe_resid"].append(y_con[rr].sum() / pred_con[rr].sum())
+                bs["localdev"].append(local_dev(y_con[rr], pred_con[rr], pred_off[rr]))
+            for k_, v in bs.items():
+                out[f"{k_}_{g}_se"] = np.nanstd(v, ddof=1)
+    return out
+
+
 # ================================== 1. sweep of the background threshold ==================================
 bg_cache = {}   # (feature set, seed) -> (lograte, pred_syn): each background is fitted once
 
@@ -293,9 +399,11 @@ for corr, pcol in CORRECTIONS:
 L.to_csv(f"{a.out_dir}/tuned_labels.tsv", sep="\t")
 
 # ================================== 3. comparison of the feature sets ==================================
-def chained_metrics(bg_feats, sel_feats, seeds, nthread):
-    """Mean over seeds of the fit and driver metrics of the chained model with these feature sets."""
-    rows = []
+def chained_metrics(bg_feats, sel_feats, seeds, nthread, boot=False):
+    """Mean over seeds of the fit and driver metrics of the chained model with these feature sets.
+    NOTE (02/12/2026): + part B metrics (residual excess, obs/exp, local deviance) on the predictions averaged over
+    seeds; bootstrap SE only with boot=True (not for the control draws)."""
+    rows, pc_s, po_s = [], [], []
     for s in seeds:
         # background from the cache (filled in the main thread before the parallel control draws: read only there)
         lograte, pred_syn = bg_cache[(tuple(bg_feats), s)] if (tuple(bg_feats), s) in bg_cache \
@@ -306,27 +414,35 @@ def chained_metrics(bg_feats, sel_feats, seeds, nthread):
                  dev_expl_sel_on_top=1 - deviance_poisson(y_con, pred_con) / deviance_poisson(y_con, pred_off))
         r.update(driver_metrics(np.log(pred_con / pred_off)))
         rows.append(r)
-    return pd.DataFrame(rows).mean().to_dict()
+        pc_s.append(pred_con); po_s.append(pred_off)
+    out = pd.DataFrame(rows).mean().to_dict()
+    pc, po = np.mean(pc_s, axis=0), np.mean(po_s, axis=0)
+    out.update(ranking_metrics(excess_score(y_con, pc), "resid_"))
+    out.update(group_metrics(pc, po, boot, np.random.default_rng(a.random_seed + 7)))
+    return out
 
 
 comp_rows, null_rows = [], []
 def add(config, corr, bg_feats, sel_feats, seeds, **extra):
     log(f"  fitting {config} [{corr}]: bg {len(bg_feats)} / sel {len(sel_feats)} features, seeds {seeds}")
     t_cfg = time.time()
-    m = chained_metrics(bg_feats, sel_feats, seeds, a.n_jobs)
+    m = chained_metrics(bg_feats, sel_feats, seeds, a.n_jobs, boot=True)   # NOTE (02/12/2026): SE for the configs
     log(f"    {config} [{corr}] done in {time.time() - t_cfg:.0f}s")
     comp_rows.append(dict(config=config, correction=corr, n_bg_features=len(bg_feats), n_sel_features=len(sel_feats),
                           seeds=" ".join(map(str, seeds)), bg_features=",".join(bg_feats),
                           sel_features=",".join(sel_feats), **m, **extra))
     log(f"  {config} [{corr}] bg {len(bg_feats)} / sel {len(sel_feats)}: dev bg {m['dev_expl_bg_on_syn']:.4f}, offset "
         f"{m['dev_expl_bg_offset_on_contrast']:.4f}, sel on top {m['dev_expl_sel_on_top']:.4f}, AUC any "
-        f"{m.get('auc_any', np.nan):.3f}")
+        f"{m.get('auc_any', np.nan):.3f}; residual-excess AUC any {m.get('resid_auc_any', np.nan):.3f}, local deviance "
+        f"any {m.get('localdev_any', np.nan):.4f}, obs/exp any offset {m.get('oe_offset_any', np.nan):.2f} -> residual "
+        f"{m.get('oe_resid_any', np.nan):.2f}")
     return m
 
 
 log(f"=== 3. comparison of the feature sets (control: {a.n_random} draws per distinct S-set, seeds {control_seeds}, "
     f"{a.workers} workers)")
 add("full", "-", FEATS, FEATS, a.seeds)
+add("sel_all", "-", O_set, FEATS, a.seeds)   # NOTE (02/12/2026): background O-set, selection all features
 add("only_O", "-", O_set, O_set, a.seeds)
 done_sets = {}
 CORR_CODE = {"uncorrected": 1, "BH": 2, "maxT": 3}
@@ -377,11 +493,31 @@ for corr, _ in CORRECTIONS:
     N = pd.DataFrame([r for r in null_rows if r["correction"] == corr])
     p_row = dict(config="S_isolated_vs_control_p", correction=corr, n_bg_features=len(O_set), n_sel_features=len(S_set),
                  seeds=" ".join(map(str, control_seeds)))
-    for col in [c for c in N.columns if c.startswith(("auc_", "ap_over_base_", "dev_expl_sel_on_top"))]:
+    for col in [c for c in N.columns if c.startswith(("auc_", "ap_over_base_", "dev_expl_sel_on_top", "localdev_"))
+                and not c.endswith("_se") and c in s_iso_ctrl]:
         p_row[col] = (1 + (N[col] >= s_iso_ctrl[col]).sum()) / (1 + len(N))
     comp_rows.append(p_row)
     log(f"  {corr}: S_isolated vs control, empirical p: AUC any {p_row.get('auc_any', np.nan):.3f}, "
         f"selection on top {p_row.get('dev_expl_sel_on_top', np.nan):.3f}")
+# ================================== 4. part A: driver detection by excess ==================================
+# NOTE (02/12/2026, Gab): background only, no selection model; observed count vs background offset
+log("=== 4. A. driver detection by excess over the background (no selection model)")
+exc_rows = []
+for config, bg_feats in (("bg_O", O_set), ("bg_all", FEATS)):
+    offs = [class_offset(lograte) for lograte, _ in background_all_seeds(bg_feats, a.seeds)]
+    po = np.mean(offs, axis=0)
+    row = dict(config=config, n_bg_features=len(bg_feats), bg_features=",".join(bg_feats),
+               dev_expl_bg_offset_on_contrast=1 - deviance_poisson(y_con, po) / deviance_poisson(y_con, const_con))
+    row.update(ranking_metrics(excess_score(y_con, po), "excess_"))
+    gm = group_metrics(po, po, True, np.random.default_rng(a.random_seed + 7))   # pred_con = offset: residual = offset
+    row.update({k_: v for k_, v in gm.items() if k_.startswith(("oe_offset", "n_bins", "n_clusters"))})
+    exc_rows.append(row)
+    log(f"  {config} ({len(bg_feats)} features): excess AUC any {row.get('excess_auc_any', np.nan):.3f} (OG "
+        f"{row.get('excess_auc_OG', np.nan):.3f}, TSG {row.get('excess_auc_TSG', np.nan):.3f}), AP any "
+        f"{row.get('excess_ap_over_base_any', np.nan):.2f}x; obs/exp any {row['oe_offset_any']:.2f} "
+        f"(se {row.get('oe_offset_any_se', np.nan):.2f}), non-driver {row['oe_offset_nondriver']:.3f}")
+pd.DataFrame(exc_rows).to_csv(f"{a.out_dir}/detection_excess.tsv", sep="\t", index=False)
 pd.DataFrame(comp_rows).to_csv(f"{a.out_dir}/comparison.tsv", sep="\t", index=False)
 pd.DataFrame(null_rows).to_csv(f"{a.out_dir}/control_null.tsv", sep="\t", index=False)
-log(f"written sweep.tsv, tuned_labels.tsv, comparison.tsv, control_null.tsv, settings.tsv in {a.out_dir}")
+log(f"written sweep.tsv, tuned_labels.tsv, comparison.tsv, control_null.tsv, detection_excess.tsv, settings.tsv in "
+    f"{a.out_dir}")
