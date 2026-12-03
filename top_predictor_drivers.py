@@ -17,6 +17,10 @@ Per cohort x contrast:
      (gene_bin_weighted_sites.tsv: genes with coding sites in the bin), with observed counts and selection multiplier;
      the 30 genes with the most S-top non-driver bins.
   4. reference: the 10 most frequent top predictors in driver bins and in non-driver bins.
+NOTE (03/12/2026, Gab: restrict to bins with high selection multiplier): --top_mult_frac q keeps only the q share of
+  bins with the largest out-of-fold log selection multiplier of the contrast (log_sel_multiplier of bins_shap: features
+  only, the bin's own count never enters, so the restriction is not circular); every table is computed inside that
+  subset (the "all bins" row and the Fisher test included). Default: all bins (as the first run).
 Inputs : <run_dir>/bins_shap_<contrast>.tsv.gz (pilot_interaction_identity.py --save_shap / --shap_only, same settings
          as the n2000 run), <labels_run_dir>/<contrast>/chained_identity.tsv (n2000 labels),
          analyses/v4/<C>/20000bp/context_weighted_sites_pooled/gene_bin_weighted_sites.tsv (bin -> genes)
@@ -36,6 +40,8 @@ p.add_argument("--gene_bins", required=True)
 p.add_argument("--contrasts", nargs="+", default=["mut_mis", "mut_trunc"])
 p.add_argument("--alpha", type=float, default=0.05)
 p.add_argument("--out_dir", required=True)
+p.add_argument("--top_mult_frac", type=float, default=None,
+               help="NOTE (03/12/2026): keep only this share of bins with the largest selection multiplier")
 a = p.parse_args()
 os.makedirs(a.out_dir, exist_ok=True)
 
@@ -75,6 +81,15 @@ for contrast in a.contrasts:
     else:
         print(f"  WARNING: {f_imp} not found: reproducibility vs the labels run NOT checked", flush=True)
 
+    if a.top_mult_frac is not None:   # NOTE (03/12/2026)
+        if not 0 < a.top_mult_frac <= 1:
+            sys.exit(f"ERROR: --top_mult_frac {a.top_mult_frac} must be in (0, 1]")
+        n_all, n_drv_all = len(B), int(((B["dist.to.closest.OG"] == 0) | (B["dist.to.closest.TSG"] == 0)).sum())
+        thr = B["log_sel_multiplier"].quantile(1 - a.top_mult_frac)
+        B = B[B["log_sel_multiplier"] >= thr].reset_index(drop=True)
+        n_drv = int(((B["dist.to.closest.OG"] == 0) | (B["dist.to.closest.TSG"] == 0)).sum())
+        print(f"  --top_mult_frac {a.top_mult_frac}: kept {len(B)} of {n_all} bins (log multiplier >= {thr:.4f}, "
+              f"multiplier >= {np.exp(thr):.3f}); driver bins kept {n_drv} of {n_drv_all}", flush=True)
     shap = B[feat_cols].to_numpy(float)
     top_j = np.abs(shap).argmax(axis=1)
     top = np.array(feat_cols)[top_j]
