@@ -100,6 +100,9 @@ p_.add_argument("--rep", type=int, required=True, help="replicate: seed of the r
 p_.add_argument("--out_dir", required=True)
 p_.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                 help="NOTE (02/12/2026): override a parameter on top of the scenario (calibration grid), repeatable")
+p_.add_argument("--dump_truth", action="store_true",
+                help="NOTE (03/12/2026): also write bin_truth.tsv (per-bin true expected count and planted multipliers, for "
+                     "the oracle check sim_oracle_check.py); uses no random draw, so the world is identical")
 p_.add_argument("--base_set", action="append", default=[], metavar="KEY=VALUE",
                 help="NOTE (02/12/2026): calibrated cohort baseline, applied BEFORE the scenario (relative levels act on it)")
 a = p_.parse_args()
@@ -284,6 +287,18 @@ for f in FEATS:
 for f, v in synth.items():
     out[f] = v
 out.to_csv(f"{a.out_dir}/sim_dataset.tsv", sep="\t", index=False)
+if a.dump_truth:   # NOTE (03/12/2026): per-bin truth for the oracle check; deterministic (no random draw)
+    in_gene = lambda gs: np.isin(gene, gs)
+    pd.DataFrame({"binID": d["binID"], "gene_unit": gene,
+                  "selected_class": "truncating" if P["SEL_TRUNC"] == 1 else "missense",
+                  "mu_selected": mu_sel,                                          # true expected count, selected class
+                  "m_broad": np.where(in_gene(broad_drivers), P["M_BROAD"], 1.0),  # planted multipliers by component
+                  "m_neg": np.where(in_gene(top_neg), P["M_NEG"], 1.0),
+                  "m_rare": np.where(in_gene(rare_genes), P["M_RARE"], 1.0),
+                  "m_free": np.where(in_gene(free_genes), P["M_FREE"], 1.0),
+                  "c_factor": np.exp(P["GAMMA_C"] * Z[C_feat]), "local_c_factor": local_C,
+                  "in_top_broad": in_gene(top_broad), "in_top_neg": in_gene(top_neg), "in_rare": in_gene(rare_genes),
+                  "hotspot": hot}).to_csv(f"{a.out_dir}/bin_truth.tsv", sep="\t", index=False)
 
 role = {f: "O" for f in O_feats}
 role.update({S_broad: "S_broad", S_neg: "S_neg", C_feat: "C", "syn_S_rare": "S_rare", "syn_C_local": "C_local"})
