@@ -122,6 +122,15 @@ NOTE (02/12/2026, Gab: local action of a feature): --local_stats adds LOCAL summ
   Each statistic gets the same null treatment as imp_sel (empirical p, BH and Westfall-Young max-T over the real
   features), written to chained_identity_local.tsv (contrast, feature, shadow, stat, obs, null_mean, null_sd, p,
   p_bh, p_maxT). No shadow bar is applied there. Parts / merge carry the local null values (kind loc_<stat>).
+NOTE (03/12/2026, Gab: is the top predictor of a bin an S feature, and is that bin a known driver?): --save_shap writes
+  the per-bin held-out SHAP of the selection model (mean over --seeds, the same matrix used for the direction) to
+  <out_dir>/bins_shap_<contrast>.tsv.gz: binID, observed count of the class, out-of-fold log selection multiplier and
+  background log-rate per site (means over seeds), dist.to.closest.OG / TSG if present, then one column per feature and
+  shadow (SHAP on the log-rate scale, float32). --shap_only does the observed fits only (no null reruns, --n_null
+  ignored) and writes, instead of chained_identity.tsv, shap_only_importance.tsv (contrast, feature, shadow, imp_bg,
+  imp_sel): with the settings of a finished run they must equal its imp_bg / imp_sel (built-in reproducibility check;
+  the observed fit uses no random draws apart from the shadows, which come first). Defaults unchanged: without the
+  options every output is byte-identical.
 Usage (cluster, pilot env, from the root of the repository)
   python pilot_interaction_identity.py --dataset data/feature_matrix/<1 Mb dataset> --gene_na_to_zero \
       --labels config/predictor_identity_labels.tsv --block_bins 2 --max_buffer_bins 2 --out_dir <dir>
@@ -181,10 +190,21 @@ p.add_argument("--used_frac_folds", type=float, default=0.5,
                help="NOTE (01/12/2026): per_feature: fraction of folds the feature must win (pilot --used_frac_chroms)")
 p.add_argument("--local_stats", action="store_true",
                help="NOTE (02/12/2026): local summaries of the selection importance -> chained_identity_local.tsv")
+p.add_argument("--save_shap", action="store_true",
+               help="NOTE (03/12/2026): write the per-bin SHAP of the selection model (bins_shap_<contrast>.tsv.gz)")
+p.add_argument("--shap_only", action="store_true",
+               help="NOTE (03/12/2026): observed fits only (no null reruns), implies --save_shap")
 a = p.parse_args()
+if a.shap_only:   # NOTE (03/12/2026)
+    a.save_shap = True
+    if a.null_range is not None or a.null_parts_dir is not None:
+        sys.exit("ERROR: --shap_only does the observed fits only: it cannot be combined with --null_range / --null_parts_dir")
+    if len(a.contrasts) > 1 and not a.rng_per_contrast:
+        sys.exit("ERROR: --shap_only with several contrasts needs --rng_per_contrast: without it the shadows of the later "
+                 "contrasts depend on the skipped null draws and would differ from those of a full run")
 if a.shadow_mode == "per_feature" and a.n_shadows < 1:
     sys.exit(f"ERROR: --n_shadows {a.n_shadows}: at least 1 copy per feature is needed")
-if 1 / (1 + a.n_null) >= a.alpha:
+if 1 / (1 + a.n_null) >= a.alpha and not a.shap_only:
     sys.exit(f"--n_null {a.n_null}: the smallest possible p_sel is 1/(1+n_null) = {1 / (1 + a.n_null):.3f} >= --alpha "
              f"{a.alpha}: no feature could ever be called S; use n_null >= {int(np.ceil(1 / a.alpha))}")
 null_seeds = a.null_seeds if a.null_seeds is not None else a.seeds   # NOTE (30/11/2026)
@@ -367,6 +387,7 @@ def fit_poisson(X, y, log_offset, seed, nthread=None):
 rng = np.random.default_rng(a.random_seed)
 result_rows, null_rows, fit_rows = [], [], []
 local_rows = []   # NOTE (02/12/2026): --local_stats
+shap_only_rows = []   # NOTE (03/12/2026): --shap_only
 check_rows, mult_tabs = [], []   # NOTE (30/11/2026): driver_check
 CONTRAST_CODE = {"mut_mis": 1, "mut_trunc": 2}   # NOTE (30/11/2026): fixed codes for --rng_per_contrast
 for contrast in a.contrasts:
@@ -518,6 +539,21 @@ for contrast in a.contrasts:
         imp_bg_s, imp_sel_s = np.array(imp_bg_s), np.array(imp_sel_s)
         imp_bg, imp_sel = imp_bg_s.mean(axis=0), imp_sel_s.mean(axis=0)
         shap_mean = shap_sum / len(a.seeds)
+    if a.save_shap and a.null_range is None:   # NOTE (03/12/2026): per-bin SHAP of the selection model (see header)
+        B = pd.DataFrame({"binID": d["binID"].to_numpy(), "observed": y_con_obs,
+                          "log_sel_multiplier": log_mult_sum / len(a.seeds),
+                          "bg_lograte": bg_lograte_sum / len(a.seeds)})
+        for col in ("dist.to.closest.OG", "dist.to.closest.TSG"):
+            if col in d.columns:
+                B[col] = d[col].to_numpy()
+        B = pd.concat([B, pd.DataFrame(shap_mean.astype(np.float32), columns=names)], axis=1)
+        B.to_csv(f"{a.out_dir}/bins_shap_{contrast}.tsv.gz", sep="\t", index=False, float_format="%.6g")
+        log(f"  written bins_shap_{contrast}.tsv.gz ({n_bins} bins, {k} SHAP columns)")
+    if a.shap_only:   # NOTE (03/12/2026): no null reruns; importances kept for the reproducibility check
+        for j, name in enumerate(names):
+            shap_only_rows.append(dict(contrast=contrast, feature=name, shadow=bool(is_shadow[j]),
+                                       imp_bg=imp_bg[j], imp_sel=imp_sel[j]))
+        continue
 
     # null of the selection model: parametric bootstrap from a background model fitted on ALL synonymous counts
     syn_mean_all = np.log(y_syn_obs.sum() / s_syn.sum())
@@ -724,6 +760,11 @@ for contrast in a.contrasts:
 if a.null_range is not None:   # NOTE (01/12/2026): parts mode writes only its null slices
     log(f"parts mode: null reruns {a.null_range[0]}..{a.null_range[1] - 1} written in {a.out_dir}; run the merge "
         f"(--null_parts_dir {a.out_dir}) once every slice is done")
+    sys.exit(0)
+if a.shap_only:   # NOTE (03/12/2026): observed fits only
+    pd.DataFrame(shap_only_rows).to_csv(f"{a.out_dir}/shap_only_importance.tsv", sep="\t", index=False)
+    pd.DataFrame(fit_rows).to_csv(f"{a.out_dir}/model_fit.tsv", sep="\t", index=False)
+    log(f"--shap_only: written shap_only_importance.tsv, model_fit.tsv, bins_shap_<contrast>.tsv.gz in {a.out_dir}")
     sys.exit(0)
 pd.DataFrame(result_rows).to_csv(f"{a.out_dir}/chained_identity.tsv", sep="\t", index=False)
 pd.DataFrame(null_rows).to_csv(f"{a.out_dir}/chained_null.tsv", sep="\t", index=False)
