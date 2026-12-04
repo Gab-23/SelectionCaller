@@ -56,6 +56,16 @@ NOTE (04/12/2026, Gab, after the first axis_partial run): with the fixed ridge C
   TUNED: a 4th coordinate of the search over --beta_ridges (start 1e4 if in the grid), and the round limit is
   --axis_max_rounds (300). Diagnosis on the BRCA data: ridge 1e4 converges in ~50 rounds and the axis loads on
   25_Quies / GC / promoter states instead of the ohnolog pair. CORE_RIDGE is unchanged for the other models.
+NOTE (04/12/2026, Gab, after the axis2 run): two options, both off by default (default = previous behaviour).
+  --layer_weighting events: each layer's rows weighted by 1 / (the layer's training events), mean weight 1, so every
+    layer has an equal say in the SHARED parameters (beta, and the core of the old pooled model) whatever its event
+    volume (default "rows": equal total weight per layer by rows, as before). Within one layer the weight is a constant
+    and only rescales lambda_l, which is tuned. Not divided by the overdispersion (that would be inverse-variance
+    weighting, a different goal). Alone fits are unweighted, as before.
+  --thin_layer L --thin_frac f: binomial thinning of layer L's counts (each event kept with probability f, seed
+    --thin_seed), to make one layer data-poor on purpose. Every model is FITTED on the thinned counts with exposure x f
+    for that layer (so its rate stays on the full-data scale) and SCORED on the held-out chromosomes against the FULL
+    counts and exposure. Question: does borrowing the shared axis help a layer more as it gets data-poorer?
 Validation: leave one chromosome out. Per layer: held-out deviance explained = 1 - dev(model) / dev(layer intercept +
   exposure only, fitted on the training chromosomes).
 
@@ -104,12 +114,20 @@ p.add_argument("--beta_ridges", type=float, nargs="+", default=[1, 100, 10000, 1
                help="axis_partial: grid of the ridge on the axis direction beta, tuned (NOTE 04/12/2026)")
 p.add_argument("--axis_max_rounds", type=int, default=300,
                help="axis_partial: max rounds of the alternating fit (NOTE 04/12/2026; was 100)")
+p.add_argument("--layer_weighting", choices=["rows", "events"], default="rows",
+               help="stacked fits: rows = equal total weight per layer (before); events = weight 1 / layer events "
+                    "(equal say in the shared parameters) (NOTE 04/12/2026)")
+p.add_argument("--thin_layer", default=None, help="layer to thin (syn, cna_gain, cna_loss); none by default")
+p.add_argument("--thin_frac", type=float, default=1.0, help="share of the layer's events kept (binomial thinning)")
+p.add_argument("--thin_seed", type=int, default=1)
 p.add_argument("--out_dir", required=True)
 a = p.parse_args()
 os.makedirs(a.out_dir, exist_ok=True)
 
 CORE_RIDGE = 1.0   # fixed small ridge on beta_core (numerical stability with collinear features); not tuned
 LAYERS = ["syn", "cna_gain", "cna_loss"]
+if a.thin_layer is not None and (a.thin_layer not in LAYERS or not 0 < a.thin_frac <= 1):
+    sys.exit(f"ERROR: --thin_layer must be one of {LAYERS} and --thin_frac in (0, 1]; got {a.thin_layer}, {a.thin_frac}")
 t0 = time.time()
 log_file = open(f"{a.out_dir}/log.txt", "w")
 
@@ -220,6 +238,17 @@ for layer in ("cna_gain", "cna_loss"):
                               "exposure": n_patients * D.loc[cna_ok, "probe_density"].to_numpy()}))
 R = pd.concat(rows, ignore_index=True)
 R["chr"] = D["chr"].to_numpy()[R["bin"]]
+# NOTE (04/12/2026): y / exposure are what the models are FITTED on; y_full / exposure_full what they are SCORED on.
+# Identical unless --thin_layer is given.
+R["y_full"], R["exposure_full"] = R["y"].astype(float), R["exposure"].astype(float)
+if a.thin_layer is not None:
+    m_thin = (R["layer"] == a.thin_layer).to_numpy()
+    rng_thin = np.random.default_rng(a.thin_seed)
+    R["y"] = R["y"].astype(float)
+    R.loc[m_thin, "y"] = rng_thin.binomial(R.loc[m_thin, "y"].astype(int).to_numpy(), a.thin_frac).astype(float)
+    R.loc[m_thin, "exposure"] = R.loc[m_thin, "exposure"] * a.thin_frac   # keeps the fitted rate on the full scale
+    log(f"THINNING: {a.thin_layer} counts kept with probability {a.thin_frac} (seed {a.thin_seed}): "
+        f"{R.loc[m_thin, 'y_full'].sum():.0f} -> {R.loc[m_thin, 'y'].sum():.0f} events for fitting; scoring on the full counts")
 D[["binID", "mut_n_syn", "wsites_syn", "cna_gain", "cna_loss", "probe_density"]].to_csv(
     f"{a.out_dir}/layer_counts.tsv", sep="\t", index=False)
 for layer in LAYERS:
@@ -289,11 +318,18 @@ def penalties(L, lam_module, with_modules):
     return np.concatenate(pen)
 
 
-def layer_weights(layer_idx, L):
-    """Equal total weight per layer, mean weight 1 (Gab 04/12/2026: weight, do not undersample)."""
+def layer_weights(layer_idx, L, y):
+    """rows (default): equal total weight per layer, mean weight 1 (Gab 04/12/2026: weight, do not undersample).
+    events (NOTE 04/12/2026): weight 1 / (layer's events in these rows), mean weight 1 -> equal say in shared parameters."""
     n = len(layer_idx)
-    counts = np.bincount(layer_idx, minlength=L)
-    return n / (L * counts[layer_idx])
+    if a.layer_weighting == "rows":
+        counts = np.bincount(layer_idx, minlength=L)
+        return n / (L * counts[layer_idx])
+    events = np.bincount(layer_idx, weights=y, minlength=L)
+    if np.any(events <= 0):
+        sys.exit(f"ERROR: --layer_weighting events: a layer has no events in the training rows ({events})")
+    w = 1.0 / events[layer_idx]
+    return w * n / w.sum()
 
 
 def zscore(train_X, other_X):
@@ -316,8 +352,9 @@ def fit_and_predict(R_tr, R_te):
     Xtr, Xte, n_na = zscore(Xtr_raw, Xte_raw)
     ltr = R_tr["layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
     lte = R_te["layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
-    ytr, offtr, offte = R_tr["y"].to_numpy(float), np.log(R_tr["exposure"].to_numpy()), np.log(R_te["exposure"].to_numpy())
-    w = layer_weights(ltr, len(LAYERS))
+    ytr, offtr = R_tr["y"].to_numpy(float), np.log(R_tr["exposure"].to_numpy())
+    offte = np.log(R_te["exposure_full"].to_numpy())      # NOTE (04/12/2026): scoring exposure (= exposure if no thinning)
+    w = layer_weights(ltr, len(LAYERS), ytr)
     pred = {}
     # alone: one GLM per layer (intercept + features), ridge on the features tuned over the same grid as the modules
     # (NOTE 04/12/2026; before: fixed CORE_RIDGE only)
@@ -433,9 +470,10 @@ for ch in chroms:
     ltr = R.loc[~te, "layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
     lte = R.loc[te, "layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
     folds.append(dict(te=te, Xtr=Xtr, Xte=Xte, ltr=ltr, lte=lte, ytr=R.loc[~te, "y"].to_numpy(float),
-                      offtr=np.log(R.loc[~te, "exposure"].to_numpy()), offte=np.log(R.loc[te, "exposure"].to_numpy()),
-                      w=layer_weights(ltr, len(LAYERS))))
-y_rows = R["y"].to_numpy(float)
+                      offtr=np.log(R.loc[~te, "exposure"].to_numpy()),
+                      offte=np.log(R.loc[te, "exposure_full"].to_numpy()),
+                      w=layer_weights(ltr, len(LAYERS), R.loc[~te, "y"].to_numpy(float))))
+y_rows = R["y_full"].to_numpy(float)      # NOTE (04/12/2026): scored on the full counts
 layer_masks = [(R["layer"] == layer).to_numpy() for layer in LAYERS]
 dev_null_layer = [deviance_poisson(y_rows[m], held["null"][m]) for m in layer_masks]
 axis_tried = {}   # setting (3 lambdas + beta ridge) -> (held-out mu, dev explained per layer, mean)
@@ -492,7 +530,7 @@ log(f"axis_partial: chosen lambdas {dict(zip(LAYERS, AXIS_LAMBDAS))}, beta ridge
 out_rows = []
 for layer in LAYERS:
     m = (R["layer"] == layer).to_numpy()
-    y = R.loc[m, "y"].to_numpy(float)
+    y = R.loc[m, "y_full"].to_numpy(float)
     dev_null = deviance_poisson(y, held["null"][m])
     for model in MODELS:
         dev = deviance_poisson(y, held[model][m])
@@ -520,22 +558,22 @@ for layer in LAYERS:
         m = ((R["layer"] == layer) & (R["chr"] == ch)).to_numpy()
         if not m.any():
             continue
-        y = R.loc[m, "y"].to_numpy(float)
+        y = R.loc[m, "y_full"].to_numpy(float)
         dev_null = deviance_poisson(y, held["null"][m])
         for model in MODELS:
             dev = deviance_poisson(y, held[model][m])
             chr_rows.append(dict(cohort=a.cohort, layer=layer, chr=ch, model=model, n_rows=int(m.sum()), dev_model=dev,
                                  dev_null=dev_null, dev_explained=1 - dev / dev_null if dev_null > 0 else np.nan))
 pd.DataFrame(chr_rows).to_csv(f"{a.out_dir}/heldout_deviance_by_chr.tsv", sep="\t", index=False)
-PRED = pd.DataFrame({"binID": D["binID"].to_numpy()[R["bin"]], "layer": R["layer"], "chr": R["chr"], "observed": R["y"],
-                     "exposure": R["exposure"], **{f"mu_{m}": held[m] for m in MODELS + ["null"]}})
+PRED = pd.DataFrame({"binID": D["binID"].to_numpy()[R["bin"]], "layer": R["layer"], "chr": R["chr"],
+                     "observed": R["y_full"], "exposure": R["exposure_full"], "observed_fit": R["y"], **{f"mu_{m}": held[m] for m in MODELS + ["null"]}})
 PRED.to_csv(f"{a.out_dir}/heldout_predictions.tsv.gz", sep="\t", index=False)
 
 # ======================================== full-data fit: module size and coefficients ===============================
 Xz, _, _ = zscore(X_all[R["bin"].to_numpy()], X_all[R["bin"].to_numpy()])   # all rows are training here
 lidx = R["layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
-w = layer_weights(lidx, len(LAYERS))
-y, off = R["y"].to_numpy(float), np.log(R["exposure"].to_numpy())
+y, off = R["y"].to_numpy(float), np.log(R["exposure"].to_numpy())   # full-data fit on the fitting counts
+w = layer_weights(lidx, len(LAYERS), y)
 Z = design(Xz, lidx, LAYERS, True)
 size_rows, coef_rows = [], []
 for lam in a.lambdas:
