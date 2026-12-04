@@ -27,12 +27,20 @@ Features: same rules as pilot_interaction_identity.py (--gene_na_to_zero always 
   and constant columns; Hi-C eigenvectors oriented by GC per chromosome; targets, exposures and dist.to.closest.OG/TSG
   excluded). For the LINEAR model: distances log10(1 + d), every feature then z-scored on the training chromosomes;
   remaining NA -> 0 after z-scoring (= training mean), counted in the log.
+NOTE (04/12/2026, Gab, after the first run): the fit "alone" had only the fixed ridge CORE_RIDGE, so it overfitted
+  and the comparison favoured pooling (more shrinkage, not necessarily sharing). Now "alone" is fitted with the ridge on
+  its features tuned over the SAME grid as the modules (alone_ridge_<x>; alone_ridge_1 = the old "alone"), and the
+  summary compares the best alone with the best pooled fit per layer (both chosen on the held-out data: optimistic
+  in the same way). Held-out predictions and per-chromosome deviances are saved to find where a layer breaks.
 Validation: leave one chromosome out. Per layer: held-out deviance explained = 1 - dev(model) / dev(layer intercept +
   exposure only, fitted on the training chromosomes).
 
 Outputs in --out_dir:
-  heldout_deviance.tsv  cohort, layer, model (alone / pooled_lambda_<x> / core_only), dev_model, dev_null,
+  heldout_deviance.tsv  cohort, layer, model (alone_ridge_<x> / pooled_lambda_<x> / core_only), dev_model, dev_null,
                         dev_explained (summed over the held-out chromosomes)
+  heldout_deviance_by_chr.tsv  same, per held-out chromosome (NOTE 04/12/2026)
+  heldout_predictions.tsv.gz   per row (bin x layer): binID, layer, chr, observed, exposure, held-out mean of every
+                        model and of the null (NOTE 04/12/2026)
   module_size.tsv       per lambda and layer: ||delta_l|| / ||beta_core|| (full data fit): how far a layer departs
   coefficients.tsv      full-data coefficients (core and modules) per lambda
   layer_counts.tsv      per bin: counts and exposures of the three layers (to check the inputs)
@@ -256,7 +264,9 @@ def zscore(train_X, other_X):
     return np.nan_to_num(zt), np.nan_to_num(zo), n_na
 
 
-MODELS = ["alone"] + [f"pooled_lambda_{lam:g}" for lam in a.lambdas] + ["core_only"]
+ALONE_MODELS = [f"alone_ridge_{lam:g}" for lam in a.lambdas]          # NOTE (04/12/2026): tuned ridge, see header
+POOLED_MODELS = [f"pooled_lambda_{lam:g}" for lam in a.lambdas]
+MODELS = ALONE_MODELS + POOLED_MODELS + ["core_only"]
 
 
 def fit_and_predict(R_tr, R_te):
@@ -268,14 +278,17 @@ def fit_and_predict(R_tr, R_te):
     ytr, offtr, offte = R_tr["y"].to_numpy(float), np.log(R_tr["exposure"].to_numpy()), np.log(R_te["exposure"].to_numpy())
     w = layer_weights(ltr, len(LAYERS))
     pred = {}
-    # alone: one GLM per layer (intercept + core features, ridge CORE_RIDGE)
-    mu = np.full(len(R_te), np.nan)
-    for l in range(len(LAYERS)):
-        mtr, mte = ltr == l, lte == l
-        Ztr = design(Xtr[mtr], np.zeros(mtr.sum(), int), [LAYERS[l]], False)
-        b = fit_poisson(Ztr, ytr[mtr], offtr[mtr], np.ones(mtr.sum()), penalties(1, 0, False))
-        mu[mte] = np.exp(offte[mte] + design(Xte[mte], np.zeros(mte.sum(), int), [LAYERS[l]], False) @ b)
-    pred["alone"] = mu
+    # alone: one GLM per layer (intercept + features), ridge on the features tuned over the same grid as the modules
+    # (NOTE 04/12/2026; before: fixed CORE_RIDGE only)
+    for lam in a.lambdas:
+        mu = np.full(len(R_te), np.nan)
+        for l in range(len(LAYERS)):
+            mtr, mte = ltr == l, lte == l
+            Ztr = design(Xtr[mtr], np.zeros(mtr.sum(), int), [LAYERS[l]], False)
+            pen = np.concatenate([[0.0], np.full(n_feat, lam)])
+            b = fit_poisson(Ztr, ytr[mtr], offtr[mtr], np.ones(mtr.sum()), pen)
+            mu[mte] = np.exp(offte[mte] + design(Xte[mte], np.zeros(mte.sum(), int), [LAYERS[l]], False) @ b)
+        pred[f"alone_ridge_{lam:g}"] = mu
     # pooled: core + modules, ridge lambda on the modules
     Ztr, Zte = design(Xtr, ltr, LAYERS, True), design(Xte, lte, LAYERS, True)
     for lam in a.lambdas:
@@ -321,6 +334,33 @@ T = pd.DataFrame(out_rows)
 T.to_csv(f"{a.out_dir}/heldout_deviance.tsv", sep="\t", index=False)
 log("held-out deviance explained (leave one chromosome out):\n" +
     T.pivot(index="model", columns="layer", values="dev_explained").reindex(MODELS).round(4).to_string())
+# NOTE (04/12/2026): best alone vs best pooled per layer (both chosen on the held-out data)
+summary = []
+for layer in LAYERS:
+    t = T[T["layer"] == layer].set_index("model")["dev_explained"]
+    best_alone, best_pooled = t[ALONE_MODELS].idxmax(), t[POOLED_MODELS].idxmax()
+    summary.append(dict(layer=layer, best_alone=best_alone, dev_expl_alone=t[best_alone], best_pooled=best_pooled,
+                        dev_expl_pooled=t[best_pooled], pooled_minus_alone=t[best_pooled] - t[best_alone],
+                        core_only=t["core_only"]))
+log("best alone vs best pooled:\n" + pd.DataFrame(summary).round(4).to_string(index=False))
+
+# NOTE (04/12/2026): per held-out chromosome deviances and per-row predictions
+chr_rows = []
+for layer in LAYERS:
+    for ch in chroms:
+        m = ((R["layer"] == layer) & (R["chr"] == ch)).to_numpy()
+        if not m.any():
+            continue
+        y = R.loc[m, "y"].to_numpy(float)
+        dev_null = deviance_poisson(y, held["null"][m])
+        for model in MODELS:
+            dev = deviance_poisson(y, held[model][m])
+            chr_rows.append(dict(cohort=a.cohort, layer=layer, chr=ch, model=model, n_rows=int(m.sum()), dev_model=dev,
+                                 dev_null=dev_null, dev_explained=1 - dev / dev_null if dev_null > 0 else np.nan))
+pd.DataFrame(chr_rows).to_csv(f"{a.out_dir}/heldout_deviance_by_chr.tsv", sep="\t", index=False)
+PRED = pd.DataFrame({"binID": D["binID"].to_numpy()[R["bin"]], "layer": R["layer"], "chr": R["chr"], "observed": R["y"],
+                     "exposure": R["exposure"], **{f"mu_{m}": held[m] for m in MODELS + ["null"]}})
+PRED.to_csv(f"{a.out_dir}/heldout_predictions.tsv.gz", sep="\t", index=False)
 
 # ======================================== full-data fit: module size and coefficients ===============================
 Xz, _, _ = zscore(X_all[R["bin"].to_numpy()], X_all[R["bin"].to_numpy()])   # all rows are training here
@@ -348,4 +388,4 @@ M.to_csv(f"{a.out_dir}/module_size.tsv", sep="\t", index=False)
 pd.DataFrame(coef_rows).to_csv(f"{a.out_dir}/coefficients.tsv", sep="\t", index=False)
 log("module size ||delta_l|| / ||beta_core|| (full data):\n" +
     M.pivot(index="lambda_module", columns="layer", values="module_over_core").round(3).to_string())
-log(f"written {a.out_dir}/heldout_deviance.tsv, module_size.tsv, coefficients.tsv, layer_counts.tsv, log.txt")
+log(f"written {a.out_dir}/heldout_deviance.tsv, heldout_deviance_by_chr.tsv, heldout_predictions.tsv.gz, module_size.tsv, coefficients.tsv, layer_counts.tsv, log.txt")
