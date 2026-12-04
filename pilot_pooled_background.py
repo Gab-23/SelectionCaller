@@ -32,6 +32,24 @@ NOTE (04/12/2026, Gab, after the first run): the fit "alone" had only the fixed 
   its features tuned over the SAME grid as the modules (alone_ridge_<x>; alone_ridge_1 = the old "alone"), and the
   summary compares the best alone with the best pooled fit per layer (both chosen on the held-out data: optimistic
   in the same way). Held-out predictions and per-chromosome deviances are saved to find where a layer breaks.
+NOTE (04/12/2026, Gab, after the second run): the additive core above has ONE sign for every layer, so a layer running
+  opposite to the others (syn vs CNA) can only escape through a large module, which the single lambda punishes; and one
+  lambda for all layers forces all-or-nothing pooling. Added the model "axis_partial" (partial pooling towards a SIGNED
+  shared axis, one lambda per layer):
+    log mu[i,l] = log exposure[i,l] + alpha_l + gamma_l * s_i + x_i . delta_l,     s_i = x_i . beta
+  - s        shared axis (one score per bin), sd(s) = 1 on the training rows, sign fixed by gamma_syn > 0
+  - gamma_l  sign and strength of layer l on the axis (not penalised)
+  - delta_l  how far layer l departs from its signed axis, ridge lambda_l * ||delta_l||^2: large lambda_l = the layer
+             leans on the shared axis (it pools), small lambda_l = it behaves almost alone
+  - beta     small fixed ridge CORE_RIDGE (stability with collinear features), as beta_core
+  Fit: alternating penalised Poisson GLMs (beta fixed -> per layer alpha, gamma, delta; then alpha, gamma, delta fixed
+  -> beta on all rows with equal per-layer weights), until the penalised objective stops changing; 3 starts per fit
+  (beta from the ridge fit of each layer alone), best training objective kept.
+  Choice of (lambda_syn, lambda_gain, lambda_loss): coordinate search on the held-out data (leave one chromosome out)
+  over the --lambdas grid, criterion = mean held-out deviance explained over the layers (equal per layer); start at the
+  middle of the grid, one layer at a time, until a full pass changes nothing (max --axis_passes passes). The full grid
+  (n_lambdas^3 triples) is too slow at this size; coordinate search may miss a better triple (reported in the log).
+  Chosen on the held-out data like the best alone and best pooled fits: optimistic in the same way.
 Validation: leave one chromosome out. Per layer: held-out deviance explained = 1 - dev(model) / dev(layer intercept +
   exposure only, fitted on the training chromosomes).
 
@@ -44,6 +62,14 @@ Outputs in --out_dir:
   module_size.tsv       per lambda and layer: ||delta_l|| / ||beta_core|| (full data fit): how far a layer departs
   coefficients.tsv      full-data coefficients (core and modules) per lambda
   layer_counts.tsv      per bin: counts and exposures of the three layers (to check the inputs)
+  heldout_deviance_axis.tsv  axis_partial: every lambda triple tried by the coordinate search, held-out deviance
+                        explained per layer and their mean (NOTE 04/12/2026)
+  axis_parameters.tsv   axis_partial, full-data fit at the chosen triple: per layer lambda_l, alpha_l, gamma_l,
+                        ||delta_l||, ||delta_l|| / ||gamma_l beta|| (NOTE 04/12/2026)
+  axis_coefficients.tsv per feature: beta (axis loading), Spearman correlation of s with the feature, delta_l per
+                        layer (NOTE 04/12/2026)
+  (heldout_deviance.tsv, heldout_deviance_by_chr.tsv and heldout_predictions.tsv.gz also contain axis_partial at the
+   chosen triple)
   log.txt
 Usage (cluster, pilot env, from the project root):
   python pilot_pooled_background.py --cohort BRCA \
@@ -66,6 +92,8 @@ p.add_argument("--min_abs_seg_mean", type=float, default=0.2)
 p.add_argument("--min_exonic_bp", type=float, default=500, help="syn rows: bins with cds_bp below this are dropped")
 p.add_argument("--lambdas", type=float, nargs="+", default=[1, 10, 100, 1000, 10000, 100000, 1000000],
                help="ridge penalties of the layer modules (on the weighted deviance scale, z-scored features)")
+p.add_argument("--axis_passes", type=int, default=3,
+               help="axis_partial: max passes of the coordinate search over the per-layer lambdas (NOTE 04/12/2026)")
 p.add_argument("--out_dir", required=True)
 a = p.parse_args()
 os.makedirs(a.out_dir, exist_ok=True)
@@ -192,14 +220,17 @@ n_feat = len(FEATS)
 
 
 # ======================================== penalised Poisson GLM (Newton / IRLS) =====================================
-def fit_poisson(Z, y, offset, weight, penalty, max_iter=100, tol=1e-8):
+def fit_poisson(Z, y, offset, weight, penalty, max_iter=100, tol=1e-8, b_init=None):
     """Maximise sum w (y eta - exp(eta)) - 0.5 b' diag(penalty) b with eta = offset + Z b. Newton steps with step
-    halving; returns b. penalty: one value per column of Z (0 = not penalised)."""
+    halving; returns b. penalty: one value per column of Z (0 = not penalised). b_init: optional start (NOTE 04/12/2026,
+    used by the alternating fit of axis_partial; without it the start is as before)."""
     def objective(b_, eta_):
         return np.sum(weight * (y * eta_ - np.exp(eta_))) - 0.5 * np.sum(penalty * b_ ** 2)
     # start: layer intercepts (the unpenalised first columns, one per row) at the overall mean log rate; avoids overflow
     b = np.zeros(Z.shape[1])
     b[:int(np.sum(penalty == 0))] = np.log(max((weight * y).sum(), 1e-12) / (weight * np.exp(offset)).sum())
+    if b_init is not None:
+        b = np.array(b_init, dtype=float)
     eta = offset + Z @ b
     obj = objective(b, eta)
     for _ in range(max_iter):
@@ -321,6 +352,125 @@ for ch in chroms:
     log(f"  held-out chromosome {ch}: {int(te.sum())} rows")
 log(f"feature NA left after the rules (set to the training mean): {n_na_total} cells over all folds")
 
+
+# ======================================== axis_partial: signed shared axis, one lambda per layer (NOTE 04/12/2026) ==
+def penalised_objective(y, eta, w, delta, beta, lams):
+    return (np.sum(w * (y * eta - np.exp(eta))) - 0.5 * np.sum(np.asarray(lams) * np.sum(delta ** 2, axis=1))
+            - 0.5 * CORE_RIDGE * np.sum(beta ** 2))
+
+
+def axis_eta(X, off, lidx, alpha, gamma, delta, beta):
+    return off + alpha[lidx] + gamma[lidx] * (X @ beta) + np.sum(X * delta[lidx], axis=1)
+
+
+def fit_axis_once(X, y, off, lidx, w, lams, beta_start, max_rounds=100, tol=1e-8):
+    """Alternating fit from one start of beta. Returns (params dict, penalised objective, converged)."""
+    L = len(lams)
+    beta = beta_start / max(np.std(X @ beta_start), 1e-12)
+    alpha = np.array([np.log(max(y[lidx == l].sum(), 1e-12) / np.exp(off[lidx == l]).sum()) for l in range(L)])
+    gamma, delta = np.zeros(L), np.zeros((L, X.shape[1]))
+    obj_prev = -np.inf
+    for _ in range(max_rounds):
+        # (1) beta fixed: one GLM per layer, columns [intercept, s, features]; only delta_l is penalised (lambda_l).
+        # Same per-layer weight as the stacked fit, so lambda_l is on the same scale as the pooled lambda.
+        s_axis = X @ beta
+        for l in range(L):
+            m = lidx == l
+            Z = np.column_stack([np.ones(m.sum()), s_axis[m], X[m]])
+            pen = np.concatenate([[0.0, 0.0], np.full(X.shape[1], lams[l])])
+            b = fit_poisson(Z, y[m], off[m], w[m], pen, b_init=np.concatenate([[alpha[l], gamma[l]], delta[l]]))
+            alpha[l], gamma[l], delta[l] = b[0], b[1], b[2:]
+        # (2) alpha, gamma, delta fixed: beta on all rows; d eta / d beta = gamma_l x_i
+        off_b = off + alpha[lidx] + np.sum(X * delta[lidx], axis=1)
+        beta = fit_poisson(X * gamma[lidx][:, None], y, off_b, w, np.full(X.shape[1], CORE_RIDGE), b_init=beta)
+        # identifiability: sd(s) = 1 (gamma takes the scale), gamma_syn > 0 (layer 0 = syn)
+        sd_s = max(np.std(X @ beta), 1e-12)
+        beta, gamma = beta / sd_s, gamma * sd_s
+        if gamma[0] < 0:
+            beta, gamma = -beta, -gamma
+        obj = penalised_objective(y, axis_eta(X, off, lidx, alpha, gamma, delta, beta), w, delta, beta, lams)
+        if abs(obj - obj_prev) < tol * (abs(obj) + 1):
+            return dict(alpha=alpha, gamma=gamma, delta=delta, beta=beta), obj, True
+        obj_prev = obj
+    return dict(alpha=alpha, gamma=gamma, delta=delta, beta=beta), obj, False
+
+
+def fit_axis(X, y, off, lidx, w, lams):
+    """3 starts (beta = ridge fit of each layer alone), keep the best penalised training objective."""
+    best, n_not_conv = None, 0
+    for l in range(len(lams)):
+        m = lidx == l
+        Z = np.column_stack([np.ones(m.sum()), X[m]])
+        b = fit_poisson(Z, y[m], off[m], np.ones(m.sum()), np.concatenate([[0.0], np.full(X.shape[1], 100.0)]))
+        params, obj, conv = fit_axis_once(X, y, off, lidx, w, lams, b[1:])
+        n_not_conv += not conv
+        if best is None or obj > best[1]:
+            best = (params, obj)
+    return best[0], n_not_conv
+
+
+# folds prepared once (z-scoring on the training rows, as fit_and_predict)
+folds = []
+for ch in chroms:
+    te = (R["chr"] == ch).to_numpy()
+    if not te.any():
+        continue
+    Xtr, Xte, _ = zscore(X_all[R.loc[~te, "bin"].to_numpy()], X_all[R.loc[te, "bin"].to_numpy()])
+    ltr = R.loc[~te, "layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
+    lte = R.loc[te, "layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
+    folds.append(dict(te=te, Xtr=Xtr, Xte=Xte, ltr=ltr, lte=lte, ytr=R.loc[~te, "y"].to_numpy(float),
+                      offtr=np.log(R.loc[~te, "exposure"].to_numpy()), offte=np.log(R.loc[te, "exposure"].to_numpy()),
+                      w=layer_weights(ltr, len(LAYERS))))
+y_rows = R["y"].to_numpy(float)
+layer_masks = [(R["layer"] == layer).to_numpy() for layer in LAYERS]
+dev_null_layer = [deviance_poisson(y_rows[m], held["null"][m]) for m in layer_masks]
+axis_tried = {}   # lambda triple -> (held-out mu, dev explained per layer, mean)
+
+
+def evaluate_axis(lams):
+    lams = tuple(lams)
+    if lams in axis_tried:
+        return axis_tried[lams][2]
+    mu, n_not_conv = np.full(len(R), np.nan), 0
+    for fd in folds:
+        params, nnc = fit_axis(fd["Xtr"], fd["ytr"], fd["offtr"], fd["ltr"], fd["w"], lams)
+        n_not_conv += nnc
+        mu[fd["te"]] = np.exp(axis_eta(fd["Xte"], fd["offte"], fd["lte"], params["alpha"], params["gamma"],
+                                       params["delta"], params["beta"]))
+    dexp = [1 - deviance_poisson(y_rows[m], mu[m]) / dn for m, dn in zip(layer_masks, dev_null_layer)]
+    axis_tried[lams] = (mu, dexp, float(np.mean(dexp)))
+    log(f"  axis_partial lambdas {lams}: dev explained {np.round(dexp, 4).tolist()}, mean {np.mean(dexp):.4f}"
+        + (f"; {n_not_conv} starts not converged" if n_not_conv else ""))
+    return axis_tried[lams][2]
+
+
+grid = sorted(a.lambdas)
+current = [grid[len(grid) // 2]] * len(LAYERS)
+log(f"axis_partial: coordinate search over lambda_l in {grid}, start {current}")
+best_value = evaluate_axis(current)
+for n_pass in range(a.axis_passes):
+    changed = False
+    for l in range(len(LAYERS)):
+        for lam in grid:
+            trial = list(current)
+            trial[l] = lam
+            value = evaluate_axis(trial)
+            if value > best_value + 1e-10:
+                best_value, current, changed = value, trial, True
+    log(f"  pass {n_pass + 1}: lambdas {current}, mean dev explained {best_value:.4f}")
+    if not changed:
+        break
+if changed:
+    log(f"  WARNING: the coordinate search still changed in the last pass ({a.axis_passes}); raise --axis_passes")
+AXIS_LAMBDAS = tuple(current)
+held["axis_partial"] = axis_tried[AXIS_LAMBDAS][0]
+MODELS = MODELS + ["axis_partial"]
+pd.DataFrame([dict(cohort=a.cohort, **{f"lambda_{layer}": lam for layer, lam in zip(LAYERS, k)},
+                   **{f"dev_expl_{layer}": d for layer, d in zip(LAYERS, v[1])}, mean_dev_expl=v[2],
+                   chosen=k == AXIS_LAMBDAS) for k, v in axis_tried.items()]).to_csv(
+    f"{a.out_dir}/heldout_deviance_axis.tsv", sep="\t", index=False)
+log(f"axis_partial: chosen lambdas {dict(zip(LAYERS, AXIS_LAMBDAS))} ({len(axis_tried)} triples tried)")
+
 out_rows = []
 for layer in LAYERS:
     m = (R["layer"] == layer).to_numpy()
@@ -341,7 +491,8 @@ for layer in LAYERS:
     best_alone, best_pooled = t[ALONE_MODELS].idxmax(), t[POOLED_MODELS].idxmax()
     summary.append(dict(layer=layer, best_alone=best_alone, dev_expl_alone=t[best_alone], best_pooled=best_pooled,
                         dev_expl_pooled=t[best_pooled], pooled_minus_alone=t[best_pooled] - t[best_alone],
-                        core_only=t["core_only"]))
+                        core_only=t["core_only"], axis_partial=t["axis_partial"],
+                        axis_minus_alone=t["axis_partial"] - t[best_alone]))   # NOTE (04/12/2026): axis_partial
 log("best alone vs best pooled:\n" + pd.DataFrame(summary).round(4).to_string(index=False))
 
 # NOTE (04/12/2026): per held-out chromosome deviances and per-row predictions
@@ -388,4 +539,27 @@ M.to_csv(f"{a.out_dir}/module_size.tsv", sep="\t", index=False)
 pd.DataFrame(coef_rows).to_csv(f"{a.out_dir}/coefficients.tsv", sep="\t", index=False)
 log("module size ||delta_l|| / ||beta_core|| (full data):\n" +
     M.pivot(index="lambda_module", columns="layer", values="module_over_core").round(3).to_string())
-log(f"written {a.out_dir}/heldout_deviance.tsv, heldout_deviance_by_chr.tsv, heldout_predictions.tsv.gz, module_size.tsv, coefficients.tsv, layer_counts.tsv, log.txt")
+
+# NOTE (04/12/2026): axis_partial on all data at the chosen lambdas
+params, n_not_conv = fit_axis(Xz, y, off, lidx, w, AXIS_LAMBDAS)
+if n_not_conv:
+    log(f"  WARNING: full-data axis_partial: {n_not_conv} starts not converged")
+s_full = Xz @ params["beta"]
+par_rows = []
+for l, layer in enumerate(LAYERS):
+    norm_axis = abs(params["gamma"][l]) * np.linalg.norm(params["beta"])
+    par_rows.append(dict(cohort=a.cohort, layer=layer, lambda_layer=AXIS_LAMBDAS[l], alpha=params["alpha"][l],
+                         gamma=params["gamma"][l], norm_delta=np.linalg.norm(params["delta"][l]),
+                         delta_over_axis=np.linalg.norm(params["delta"][l]) / max(norm_axis, 1e-12)))
+AP = pd.DataFrame(par_rows)
+AP.to_csv(f"{a.out_dir}/axis_parameters.tsv", sep="\t", index=False)
+AC = pd.DataFrame({"cohort": a.cohort, "feature": FEATS, "beta": params["beta"],
+                   "spearman_s_feature": [pd.Series(s_full).corr(pd.Series(Xz[:, j]), method="spearman")
+                                          for j in range(n_feat)],
+                   **{f"delta_{layer}": params["delta"][l] for l, layer in enumerate(LAYERS)}})
+AC.sort_values("beta", key=np.abs, ascending=False).to_csv(f"{a.out_dir}/axis_coefficients.tsv", sep="\t", index=False)
+log("axis_partial, full data (gamma: sign and strength per layer; delta_over_axis: departure from the signed axis):\n"
+    + AP.round(4).to_string(index=False))
+log("axis loadings, top 10 by |beta|:\n" + AC.reindex(AC["beta"].abs().sort_values(ascending=False).index)
+    .head(10)[["feature", "beta", "spearman_s_feature"]].round(3).to_string(index=False))
+log(f"written {a.out_dir}/heldout_deviance.tsv, heldout_deviance_by_chr.tsv, heldout_predictions.tsv.gz, module_size.tsv, coefficients.tsv, layer_counts.tsv, heldout_deviance_axis.tsv, axis_parameters.tsv, axis_coefficients.tsv, log.txt")
