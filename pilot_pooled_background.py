@@ -1,0 +1,351 @@
+#!/usr/bin/env python
+"""
+BURNER (04/12/2026, Gab) - decisive test of the pooled ("blank canvas") background at 1 Mb: does a background SHARED
+across alteration types (core + shrunk layer modules) predict each layer's neutral events on held-out chromosomes
+better than a background fitted on that layer alone?
+
+Layers (neutral events only, choices of Gab 04/12/2026):
+  syn       synonymous mutations per bin (mut_n_syn); exposure = context-weighted synonymous sites (wsites_syn)
+  cna_gain  patients with >= 1 breakpoint of a GAIN segment in the bin
+  cna_loss  patients with >= 1 breakpoint of a LOSS segment in the bin
+            altered segment = n_probes > 50 and |seg_mean| > 0.2 (same strict thresholds as filter_GDC_CNA_data.R);
+            breakpoints = start and end of the altered segment, except the first start / last end of each
+            chromosome of a patient (chromosome ends, not breakpoints); ALL breakpoints used (no neutrality filter);
+            exposure = n patients x mean array probes in the bin (probe density estimated from n_probes of the
+            unfiltered segments, spread uniformly along each segment, averaged over patients)
+
+Model (penalised Poisson GLM on the stacked rows bin x layer, log link):
+  log mu[i,l] = log exposure[i,l] + alpha_l + x_i . beta_core + x_i . delta_l
+  - alpha_l   layer intercept (not penalised)
+  - beta_core shared background (small fixed ridge, CORE_RIDGE, only for numerical stability)
+  - delta_l   layer module, ridge penalty lambda_module: lambda -> infinity = core only (every layer the same),
+              larger lambda = stronger pooling. The fit "alone" (one GLM per layer) is the no-pooling reference.
+  - rows weighted so that every layer has the same total weight (Gab: equal per layer), mean weight 1.
+  Poisson, not negative binomial: the dispersion does not change the fitted mean much and the comparison is on the
+  mean (held-out Poisson deviance); NB matters later for the tests, not here.
+Features: same rules as pilot_interaction_identity.py (--gene_na_to_zero always on; distance NA -> 2 Mb; drop >= 50% NA
+  and constant columns; Hi-C eigenvectors oriented by GC per chromosome; targets, exposures and dist.to.closest.OG/TSG
+  excluded). For the LINEAR model: distances log10(1 + d), every feature then z-scored on the training chromosomes;
+  remaining NA -> 0 after z-scoring (= training mean), counted in the log.
+Validation: leave one chromosome out. Per layer: held-out deviance explained = 1 - dev(model) / dev(layer intercept +
+  exposure only, fitted on the training chromosomes).
+
+Outputs in --out_dir:
+  heldout_deviance.tsv  cohort, layer, model (alone / pooled_lambda_<x> / core_only), dev_model, dev_null,
+                        dev_explained (summed over the held-out chromosomes)
+  module_size.tsv       per lambda and layer: ||delta_l|| / ||beta_core|| (full data fit): how far a layer departs
+  coefficients.tsv      full-data coefficients (core and modules) per lambda
+  layer_counts.tsv      per bin: counts and exposures of the three layers (to check the inputs)
+  log.txt
+Usage (cluster, pilot env, from the project root):
+  python pilot_pooled_background.py --cohort BRCA \
+      --dataset data/feature_matrix/<1 Mb dataset of the cohort> \
+      --exposure_file analyses/v4/BRCA/1000000bp/context_weighted_sites_pooled/bin_weighted_sites.tsv \
+      --segments resources/GDC/CNAs/aggregated/BRCA_female.bed \
+      --out_dir analyses/v4/BRCA/1000000bp/pooled_background
+"""
+import argparse, os, sys, time
+import numpy as np, pandas as pd
+
+p = argparse.ArgumentParser()
+p.add_argument("--cohort", required=True)
+p.add_argument("--dataset", required=True)
+p.add_argument("--exposure_file", required=True, help="bin_weighted_sites.tsv (wsites_syn) at the same resolution")
+p.add_argument("--segments", required=True, help="UNFILTERED GDC segments (chr start end n_probes seg_mean sample)")
+p.add_argument("--bin_size", type=int, default=1_000_000)
+p.add_argument("--min_probes", type=float, default=50)
+p.add_argument("--min_abs_seg_mean", type=float, default=0.2)
+p.add_argument("--min_exonic_bp", type=float, default=500, help="syn rows: bins with cds_bp below this are dropped")
+p.add_argument("--lambdas", type=float, nargs="+", default=[1, 10, 100, 1000, 10000, 100000, 1000000],
+               help="ridge penalties of the layer modules (on the weighted deviance scale, z-scored features)")
+p.add_argument("--out_dir", required=True)
+a = p.parse_args()
+os.makedirs(a.out_dir, exist_ok=True)
+
+CORE_RIDGE = 1.0   # fixed small ridge on beta_core (numerical stability with collinear features); not tuned
+LAYERS = ["syn", "cna_gain", "cna_loss"]
+t0 = time.time()
+log_file = open(f"{a.out_dir}/log.txt", "w")
+
+
+def log(msg):
+    line = f"[{time.time() - t0:.0f}s] {msg}"
+    print(line, flush=True)
+    log_file.write(line + "\n"); log_file.flush()
+
+
+log(f"settings: {vars(a)}; CORE_RIDGE {CORE_RIDGE}")
+
+# ======================================== features (same rules as the pilots) ========================================
+D = pd.read_csv(a.dataset, sep="\t")
+W = pd.read_csv(a.exposure_file, sep="\t", dtype={"binID": str})
+if "wsites_syn" not in W.columns:
+    sys.exit(f"ERROR: {a.exposure_file} has no wsites_syn column (expected bin_weighted_sites.tsv)")
+D = D.merge(W[["binID", "wsites_syn"]], on="binID", how="left")
+D["chr"] = D["binID"].str.split("_").str[0]
+D["idx"] = D["binID"].str.split("_").str[1].astype(int)
+ALT = [c for c in D.columns if c in ("ampl.frequency", "del.frequency", "logFC", "FDR")
+       or c.startswith(("length_coding", "length_noncoding", "mut_n_"))]
+VALIDATION_ONLY = [c for c in ("dist.to.closest.OG", "dist.to.closest.TSG") if c in D.columns]
+EXPOSURE = [c for c in D.columns if c.startswith(("sites_", "wsites_"))]
+FEATS = [c for c in D.columns if c not in ALT + VALIDATION_ONLY + EXPOSURE + ["cds_bp", "binID", "chr", "idx"]]
+gene_level = [c for c in FEATS
+              if c in ("ess_score", "haploinsufficiency_score", "complex_density", "n_complex_partners_trans",
+                       "n_PPIs_trans", "n_ohnolog_bin", "n_paralogs_bin")
+              or c.startswith(("GTEx_", "mean_n_ohnologs", "total_n_ohnologs", "mean_n_paralogs", "total_n_paralogs"))]
+for c in gene_level:
+    D[c] = D[c].fillna(0)
+dist_cols = [c for c in FEATS if c.startswith("dist")]
+for c in dist_cols:
+    D[c] = D[c].fillna(2e6)
+too_many_na = [c for c in FEATS if D[c].isna().mean() >= 0.5]
+constant = [c for c in FEATS if c not in too_many_na and D[c].nunique() <= 1]
+FEATS = [c for c in FEATS if c not in too_many_na + constant]
+log(f"{len(D)} bins, {len(FEATS)} features; gene-level NA -> 0 in {len(gene_level)}; dropped {len(too_many_na)} "
+    f"with >= 50% NA {too_many_na}, {len(constant)} constant {constant}")
+eig = [c for c in FEATS if c.startswith("eigen_")]
+if eig and "GC_content" in FEATS:
+    for ch, rows in D.groupby("chr").groups.items():
+        for c in eig:
+            r = D.loc[rows, c].corr(D.loc[rows, "GC_content"], method="spearman")
+            if pd.notna(r) and r < 0:
+                D.loc[rows, c] = -D.loc[rows, c]
+# linear model: distances on a log scale (they span 0 - 2 Mb or the whole chromosome, very skewed)
+for c in [c for c in FEATS if c.startswith("dist")]:
+    D[c] = np.log10(1 + D[c])
+
+# ======================================== CNA breakpoints and probe density ==========================================
+S = pd.read_csv(a.segments, sep="\t", header=None, names=["chr", "start", "end", "n_probes", "seg_mean", "sample"])
+S["chr"] = S["chr"].astype(str).str.replace("chr", "", regex=False)
+S = S.sort_values(["sample", "chr", "start"]).reset_index(drop=True)
+n_patients = S["sample"].nunique()
+log(f"segments: {len(S)} in {n_patients} patients ({a.segments})")
+grp = S.groupby(["sample", "chr"])
+S["first_of_chr"] = grp.cumcount() == 0
+S["last_of_chr"] = grp.cumcount(ascending=False) == 0
+altered = (S["n_probes"] > a.min_probes) & (S["seg_mean"].abs() > a.min_abs_seg_mean)
+log(f"altered segments (n_probes > {a.min_probes}, |seg_mean| > {a.min_abs_seg_mean}): {int(altered.sum())} "
+    f"(gain {int((altered & (S['seg_mean'] > 0)).sum())}, loss {int((altered & (S['seg_mean'] < 0)).sum())})")
+bp_rows = []
+for side, pos_col, skip_col in (("start", "start", "first_of_chr"), ("end", "end", "last_of_chr")):
+    m = altered & ~S[skip_col]
+    bp_rows.append(pd.DataFrame({"sample": S.loc[m, "sample"], "chr": S.loc[m, "chr"], "pos": S.loc[m, pos_col],
+                                 "layer": np.where(S.loc[m, "seg_mean"] > 0, "cna_gain", "cna_loss")}))
+BP = pd.concat(bp_rows, ignore_index=True)
+n_chr_ends = int((altered & S["first_of_chr"]).sum() + (altered & S["last_of_chr"]).sum())
+# bin index as in the backbone: bin k covers [(k - 1) * size, k * size)
+BP["binID"] = BP["chr"] + "_" + (BP["pos"] // a.bin_size + 1).astype(int).astype(str)
+# one event per patient, layer and bin (two adjacent altered segments share one boundary; per-patient counts)
+n_before = len(BP)
+BP = BP.drop_duplicates(["sample", "layer", "binID"])
+log(f"breakpoints: {n_before} (chromosome ends excluded: {n_chr_ends}); {len(BP)} after one per patient x layer x bin")
+cna_counts = BP.groupby(["binID", "layer"]).size().unstack(fill_value=0).reindex(columns=["cna_gain", "cna_loss"],
+                                                                                   fill_value=0)
+
+# probe density: each segment's probes spread uniformly along it, summed per bin, averaged over patients
+seg_first = (S["start"] // a.bin_size).astype(int).to_numpy()
+seg_last = ((S["end"] - 1) // a.bin_size).astype(int).to_numpy()
+n_span = seg_last - seg_first + 1
+rep = np.repeat(np.arange(len(S)), n_span)
+k = np.concatenate([np.arange(f, l + 1) for f, l in zip(seg_first, seg_last)])
+ov_start = np.maximum(S["start"].to_numpy()[rep], k * a.bin_size)
+ov_end = np.minimum(S["end"].to_numpy()[rep], (k + 1) * a.bin_size)
+seg_len = (S["end"] - S["start"]).clip(lower=1).to_numpy()[rep]
+probes_in_bin = S["n_probes"].to_numpy()[rep] * np.clip(ov_end - ov_start, 0, None) / seg_len
+P = pd.DataFrame({"binID": S["chr"].to_numpy()[rep] + "_" + (k + 1).astype(str), "probes": probes_in_bin})
+probe_density = P.groupby("binID")["probes"].sum() / n_patients
+
+D["cna_gain"] = D["binID"].map(cna_counts["cna_gain"]).fillna(0)
+D["cna_loss"] = D["binID"].map(cna_counts["cna_loss"]).fillna(0)
+D["probe_density"] = D["binID"].map(probe_density).fillna(0)
+n_bp_outside = int(len(BP) - D[["cna_gain", "cna_loss"]].to_numpy().sum())
+log(f"breakpoint events outside the dataset bins (blacklisted / filtered bins): {n_bp_outside}")
+
+# ======================================== stacked rows (bin x layer) ================================================
+rows = []
+syn_ok = (D["cds_bp"] >= a.min_exonic_bp) & (D["wsites_syn"] > 0) & D["mut_n_syn"].notna()
+log(f"syn rows: {int(syn_ok.sum())} of {len(D)} bins (cds_bp >= {a.min_exonic_bp}, wsites_syn > 0, count not NA)")
+rows.append(pd.DataFrame({"bin": np.where(syn_ok)[0], "layer": "syn", "y": D.loc[syn_ok, "mut_n_syn"].to_numpy(),
+                          "exposure": D.loc[syn_ok, "wsites_syn"].to_numpy()}))
+cna_ok = D["probe_density"] > 0
+log(f"CNA rows: {int(cna_ok.sum())} of {len(D)} bins (probe density > 0); exposure = {n_patients} patients x probes")
+for layer in ("cna_gain", "cna_loss"):
+    rows.append(pd.DataFrame({"bin": np.where(cna_ok)[0], "layer": layer, "y": D.loc[cna_ok, layer].to_numpy(),
+                              "exposure": n_patients * D.loc[cna_ok, "probe_density"].to_numpy()}))
+R = pd.concat(rows, ignore_index=True)
+R["chr"] = D["chr"].to_numpy()[R["bin"]]
+D[["binID", "mut_n_syn", "wsites_syn", "cna_gain", "cna_loss", "probe_density"]].to_csv(
+    f"{a.out_dir}/layer_counts.tsv", sep="\t", index=False)
+for layer in LAYERS:
+    m = R["layer"] == layer
+    log(f"  {layer}: {int(m.sum())} rows, {R.loc[m, 'y'].sum():.0f} events, mean {R.loc[m, 'y'].mean():.2f} per bin")
+X_all = D[FEATS].to_numpy(float)
+n_feat = len(FEATS)
+
+
+# ======================================== penalised Poisson GLM (Newton / IRLS) =====================================
+def fit_poisson(Z, y, offset, weight, penalty, max_iter=100, tol=1e-8):
+    """Maximise sum w (y eta - exp(eta)) - 0.5 b' diag(penalty) b with eta = offset + Z b. Newton steps with step
+    halving; returns b. penalty: one value per column of Z (0 = not penalised)."""
+    def objective(b_, eta_):
+        return np.sum(weight * (y * eta_ - np.exp(eta_))) - 0.5 * np.sum(penalty * b_ ** 2)
+    # start: layer intercepts (the unpenalised first columns, one per row) at the overall mean log rate; avoids overflow
+    b = np.zeros(Z.shape[1])
+    b[:int(np.sum(penalty == 0))] = np.log(max((weight * y).sum(), 1e-12) / (weight * np.exp(offset)).sum())
+    eta = offset + Z @ b
+    obj = objective(b, eta)
+    for _ in range(max_iter):
+        mu = np.exp(eta)
+        grad = Z.T @ (weight * (y - mu)) - penalty * b
+        hess = (Z * (weight * mu)[:, None]).T @ Z + np.diag(penalty)
+        step = np.linalg.solve(hess, grad)
+        t = 1.0
+        while True:
+            b_new = b + t * step
+            eta_new = offset + Z @ b_new
+            obj_new = objective(b_new, eta_new)
+            if obj_new >= obj - 1e-10 or t < 1e-6:
+                break
+            t /= 2
+        converged = abs(obj_new - obj) < tol * (abs(obj) + 1)
+        b, eta, obj = b_new, eta_new, obj_new
+        if converged:
+            return b
+    log(f"  WARNING: Newton did not converge in {max_iter} iterations (objective {obj:.4g})")
+    return b
+
+
+def deviance_poisson(y, mu):
+    mu = np.clip(mu, 1e-12, None)
+    return 2 * np.sum(np.where(y > 0, y * np.log(np.where(y > 0, y, 1) / mu), 0.0) - (y - mu))
+
+
+def design(Xz, layer_idx, layers_in, with_modules):
+    """Columns: one intercept per layer, core features, then (optionally) one block of features per layer (module)."""
+    n = len(layer_idx)
+    L = len(layers_in)
+    inter = np.zeros((n, L))
+    inter[np.arange(n), layer_idx] = 1
+    blocks = [inter, Xz]
+    if with_modules:
+        for l in range(L):
+            blocks.append(Xz * (layer_idx == l)[:, None])
+    return np.hstack(blocks)
+
+
+def penalties(L, lam_module, with_modules):
+    pen = [np.zeros(L), np.full(n_feat, CORE_RIDGE)]
+    if with_modules:
+        pen.append(np.full(L * n_feat, lam_module))
+    return np.concatenate(pen)
+
+
+def layer_weights(layer_idx, L):
+    """Equal total weight per layer, mean weight 1 (Gab 04/12/2026: weight, do not undersample)."""
+    n = len(layer_idx)
+    counts = np.bincount(layer_idx, minlength=L)
+    return n / (L * counts[layer_idx])
+
+
+def zscore(train_X, other_X):
+    mean = np.nanmean(train_X, axis=0)
+    sd = np.nanstd(train_X, axis=0)
+    sd[sd == 0] = 1
+    zt, zo = (train_X - mean) / sd, (other_X - mean) / sd
+    n_na = int(np.isnan(zt).sum() + np.isnan(zo).sum())
+    return np.nan_to_num(zt), np.nan_to_num(zo), n_na
+
+
+MODELS = ["alone"] + [f"pooled_lambda_{lam:g}" for lam in a.lambdas] + ["core_only"]
+
+
+def fit_and_predict(R_tr, R_te):
+    """Fit every model on the training rows and return the held-out mean per model (array per model, rows of R_te)."""
+    Xtr_raw, Xte_raw = X_all[R_tr["bin"].to_numpy()], X_all[R_te["bin"].to_numpy()]
+    Xtr, Xte, n_na = zscore(Xtr_raw, Xte_raw)
+    ltr = R_tr["layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
+    lte = R_te["layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
+    ytr, offtr, offte = R_tr["y"].to_numpy(float), np.log(R_tr["exposure"].to_numpy()), np.log(R_te["exposure"].to_numpy())
+    w = layer_weights(ltr, len(LAYERS))
+    pred = {}
+    # alone: one GLM per layer (intercept + core features, ridge CORE_RIDGE)
+    mu = np.full(len(R_te), np.nan)
+    for l in range(len(LAYERS)):
+        mtr, mte = ltr == l, lte == l
+        Ztr = design(Xtr[mtr], np.zeros(mtr.sum(), int), [LAYERS[l]], False)
+        b = fit_poisson(Ztr, ytr[mtr], offtr[mtr], np.ones(mtr.sum()), penalties(1, 0, False))
+        mu[mte] = np.exp(offte[mte] + design(Xte[mte], np.zeros(mte.sum(), int), [LAYERS[l]], False) @ b)
+    pred["alone"] = mu
+    # pooled: core + modules, ridge lambda on the modules
+    Ztr, Zte = design(Xtr, ltr, LAYERS, True), design(Xte, lte, LAYERS, True)
+    for lam in a.lambdas:
+        b = fit_poisson(Ztr, ytr, offtr, w, penalties(len(LAYERS), lam, True))
+        pred[f"pooled_lambda_{lam:g}"] = np.exp(offte + Zte @ b)
+    # core only: no modules (lambda -> infinity)
+    b = fit_poisson(design(Xtr, ltr, LAYERS, False), ytr, offtr, w, penalties(len(LAYERS), 0, False))
+    pred["core_only"] = np.exp(offte + design(Xte, lte, LAYERS, False) @ b)
+    # null per layer: intercept + exposure only, fitted on training rows of the layer
+    null = np.full(len(R_te), np.nan)
+    for l in range(len(LAYERS)):
+        mtr, mte = ltr == l, lte == l
+        null[mte] = np.exp(offte[mte]) * ytr[mtr].sum() / np.exp(offtr[mtr]).sum()
+    pred["null"] = null
+    return pred, n_na
+
+
+# ======================================== leave one chromosome out ==================================================
+chroms = [c for c in pd.unique(D["chr"])]
+held = {m: np.full(len(R), np.nan) for m in MODELS + ["null"]}
+n_na_total = 0
+for ch in chroms:
+    te = (R["chr"] == ch).to_numpy()
+    if not te.any():
+        continue
+    pred, n_na = fit_and_predict(R[~te], R[te])
+    n_na_total += n_na
+    for m in held:
+        held[m][te] = pred[m]
+    log(f"  held-out chromosome {ch}: {int(te.sum())} rows")
+log(f"feature NA left after the rules (set to the training mean): {n_na_total} cells over all folds")
+
+out_rows = []
+for layer in LAYERS:
+    m = (R["layer"] == layer).to_numpy()
+    y = R.loc[m, "y"].to_numpy(float)
+    dev_null = deviance_poisson(y, held["null"][m])
+    for model in MODELS:
+        dev = deviance_poisson(y, held[model][m])
+        out_rows.append(dict(cohort=a.cohort, layer=layer, model=model, n_rows=int(m.sum()), dev_model=dev,
+                             dev_null=dev_null, dev_explained=1 - dev / dev_null))
+T = pd.DataFrame(out_rows)
+T.to_csv(f"{a.out_dir}/heldout_deviance.tsv", sep="\t", index=False)
+log("held-out deviance explained (leave one chromosome out):\n" +
+    T.pivot(index="model", columns="layer", values="dev_explained").reindex(MODELS).round(4).to_string())
+
+# ======================================== full-data fit: module size and coefficients ===============================
+Xz, _, _ = zscore(X_all[R["bin"].to_numpy()], X_all[R["bin"].to_numpy()])   # all rows are training here
+lidx = R["layer"].map({l: i for i, l in enumerate(LAYERS)}).to_numpy()
+w = layer_weights(lidx, len(LAYERS))
+y, off = R["y"].to_numpy(float), np.log(R["exposure"].to_numpy())
+Z = design(Xz, lidx, LAYERS, True)
+size_rows, coef_rows = [], []
+for lam in a.lambdas:
+    b = fit_poisson(Z, y, off, w, penalties(len(LAYERS), lam, True))
+    core = b[len(LAYERS):len(LAYERS) + n_feat]
+    for l, layer in enumerate(LAYERS):
+        delta = b[len(LAYERS) + n_feat * (l + 1): len(LAYERS) + n_feat * (l + 2)]
+        size_rows.append(dict(cohort=a.cohort, lambda_module=lam, layer=layer, norm_core=np.linalg.norm(core),
+                              norm_module=np.linalg.norm(delta),
+                              module_over_core=np.linalg.norm(delta) / max(np.linalg.norm(core), 1e-12)))
+        coef_rows += [dict(cohort=a.cohort, lambda_module=lam, term=f"module_{layer}", feature=f, coef=c)
+                      for f, c in zip(FEATS, delta)]
+    coef_rows += [dict(cohort=a.cohort, lambda_module=lam, term="core", feature=f, coef=c) for f, c in zip(FEATS, core)]
+b = fit_poisson(design(Xz, lidx, LAYERS, False), y, off, w, penalties(len(LAYERS), 0, False))
+coef_rows += [dict(cohort=a.cohort, lambda_module=np.inf, term="core", feature=f, coef=c)
+              for f, c in zip(FEATS, b[len(LAYERS):])]
+M = pd.DataFrame(size_rows)
+M.to_csv(f"{a.out_dir}/module_size.tsv", sep="\t", index=False)
+pd.DataFrame(coef_rows).to_csv(f"{a.out_dir}/coefficients.tsv", sep="\t", index=False)
+log("module size ||delta_l|| / ||beta_core|| (full data):\n" +
+    M.pivot(index="lambda_module", columns="layer", values="module_over_core").round(3).to_string())
+log(f"written {a.out_dir}/heldout_deviance.tsv, module_size.tsv, coefficients.tsv, layer_counts.tsv, log.txt")
