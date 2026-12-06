@@ -66,6 +66,28 @@ NOTE (04/12/2026, Gab, after the axis2 run): two options, both off by default (d
     --thin_seed), to make one layer data-poor on purpose. Every model is FITTED on the thinned counts with exposure x f
     for that layer (so its rate stays on the full-data scale) and SCORED on the held-out chromosomes against the FULL
     counts and exposure. Question: does borrowing the shared axis help a layer more as it gets data-poorer?
+NOTE (04/12/2026, Gab: "compute the yardstick and implement 1, 2, 3"):
+  YARDSTICK - how much of each layer's own background does the shared axis carry? At the chosen axis_partial setting,
+    on the same held-out chromosomes, two models per target layer l (only alpha_l and gamma_l are fitted on layer l,
+    unpenalised; NO module, delta_l = 0):
+      axis_transfer  the axis (beta) is fitted on the OTHER layers only (axis_partial with their lambdas and the chosen
+                     beta ridge), then alpha_l, gamma_l on layer l's training rows: transfer to a layer whose own
+                     background is never used for the direction
+      axis_only      the axis of the full axis_partial fit (all layers) with layer l's module dropped
+    share = dev_explained(model) / dev_explained(best alone) (the layer's own neutral-trained background), in
+    yardstick.tsv. Both models are also rows of heldout_deviance.tsv.
+  (1) DOSAGE-FREE SYN: --syn_counts <table from make_copy_neutral_syn_counts.py> replaces mut_n_syn:
+      --syn_count_column syn_neutral  synonymous mutations of the patients copy-neutral in the bin, exposure =
+                                      wsites_syn x n_neutral / n_cases (rate on the per-patient scale of the cohort)
+      --syn_count_column syn_all      same definition and patients, no dosage removal (control: separates the effect of
+                                      the new count definition from the effect of removing dosage)
+      syn rows also need n_neutral >= --min_neutral_patients (both columns, so the two runs use the same rows).
+  (2) --axis_rank K (default 1 = the model above): K shared axes, s_ik = x_i . beta_k,
+      log mu[i,l] = log E + alpha_l + sum_k gamma_lk s_ik + x_i . delta_l. Identifiability: the axes are whitened
+      (uncorrelated, sd 1 on the training rows), rotated so that the gamma columns are orthogonal and ordered by size
+      (SVD of gamma), and gamma_syn,k >= 0 (with a syn layer first). K = 1 gives the previous model exactly. With 3
+      layers, rank 2 still constrains: every predictor's 3 layer effects (axis part) lie in one common plane.
+  (3) finer resolution: no code change (--bin_size 100000 with the 100 kb dataset and weighted sites).
 Validation: leave one chromosome out. Per layer: held-out deviance explained = 1 - dev(model) / dev(layer intercept +
   exposure only, fitted on the training chromosomes).
 
@@ -84,6 +106,8 @@ Outputs in --out_dir:
                         ||delta_l||, ||delta_l|| / ||gamma_l beta|| (NOTE 04/12/2026)
   axis_coefficients.tsv per feature: beta (axis loading), Spearman correlation of s with the feature, delta_l per
                         layer (NOTE 04/12/2026)
+  yardstick.tsv         per layer: dev explained of best alone, axis_transfer, axis_only and their shares (NOTE 04/12/2026)
+  (with --axis_rank K > 1: gamma / beta / spearman_s_feature are axis 1; gamma_k, beta_k, spearman_s<k>_feature added)
   (heldout_deviance.tsv, heldout_deviance_by_chr.tsv and heldout_predictions.tsv.gz also contain axis_partial at the
    chosen triple)
   log.txt
@@ -93,6 +117,9 @@ Usage (cluster, pilot env, from the project root):
       --exposure_file analyses/v4/BRCA/1000000bp/context_weighted_sites_pooled/bin_weighted_sites.tsv \
       --segments resources/GDC/CNAs/aggregated/BRCA_female.bed \
       --out_dir analyses/v4/BRCA/1000000bp/pooled_background
+  NOTE (04/12/2026): add --syn_counts analyses/v4/BRCA/1000000bp/copy_neutral_syn/syn_counts.tsv
+  [--syn_count_column syn_all] for the dosage-free syn layer (table from make_copy_neutral_syn_counts.py),
+  --axis_rank 2 for two shared axes; 100 kb: the 100 kb dataset and weighted sites with --bin_size 100000.
 """
 import argparse, os, sys, time
 import numpy as np, pandas as pd
@@ -120,6 +147,13 @@ p.add_argument("--layer_weighting", choices=["rows", "events"], default="rows",
 p.add_argument("--thin_layer", default=None, help="layer to thin (syn, cna_gain, cna_loss); none by default")
 p.add_argument("--thin_frac", type=float, default=1.0, help="share of the layer's events kept (binomial thinning)")
 p.add_argument("--thin_seed", type=int, default=1)
+# NOTE (04/12/2026): dosage-free syn counts and rank of the shared axis, see header
+p.add_argument("--syn_counts", default=None,
+               help="per-bin table from make_copy_neutral_syn_counts.py (binID, syn_all, syn_neutral, n_cases, n_neutral)")
+p.add_argument("--syn_count_column", choices=["syn_neutral", "syn_all"], default="syn_neutral")
+p.add_argument("--min_neutral_patients", type=int, default=20,
+               help="with --syn_counts: syn rows need at least this many copy-neutral patients")
+p.add_argument("--axis_rank", type=int, default=1, help="number of shared axes (1 = the original axis_partial)")
 p.add_argument("--out_dir", required=True)
 a = p.parse_args()
 os.makedirs(a.out_dir, exist_ok=True)
@@ -128,6 +162,9 @@ CORE_RIDGE = 1.0   # fixed small ridge on beta_core (numerical stability with co
 LAYERS = ["syn", "cna_gain", "cna_loss"]
 if a.thin_layer is not None and (a.thin_layer not in LAYERS or not 0 < a.thin_frac <= 1):
     sys.exit(f"ERROR: --thin_layer must be one of {LAYERS} and --thin_frac in (0, 1]; got {a.thin_layer}, {a.thin_frac}")
+if not 1 <= a.axis_rank <= len(LAYERS) - 1:
+    sys.exit(f"ERROR: --axis_rank must be between 1 and {len(LAYERS) - 1} (rank {len(LAYERS)} = no constraint); "
+             f"got {a.axis_rank}")
 t0 = time.time()
 log_file = open(f"{a.out_dir}/log.txt", "w")
 
@@ -229,8 +266,29 @@ log(f"breakpoint events outside the dataset bins (blacklisted / filtered bins): 
 rows = []
 syn_ok = (D["cds_bp"] >= a.min_exonic_bp) & (D["wsites_syn"] > 0) & D["mut_n_syn"].notna()
 log(f"syn rows: {int(syn_ok.sum())} of {len(D)} bins (cds_bp >= {a.min_exonic_bp}, wsites_syn > 0, count not NA)")
-rows.append(pd.DataFrame({"bin": np.where(syn_ok)[0], "layer": "syn", "y": D.loc[syn_ok, "mut_n_syn"].to_numpy(),
-                          "exposure": D.loc[syn_ok, "wsites_syn"].to_numpy()}))
+D["syn_used"], D["syn_exposure"] = D["mut_n_syn"], D["wsites_syn"]
+if a.syn_counts is not None:
+    # NOTE (04/12/2026): dosage-free syn (see header); same rows for syn_neutral and syn_all
+    SC = pd.read_csv(a.syn_counts, sep="\t", dtype={"binID": str})
+    missing_cols = {"binID", "syn_all", "syn_neutral", "n_cases", "n_neutral"} - set(SC.columns)
+    if missing_cols:
+        sys.exit(f"ERROR: {a.syn_counts} lacks columns {sorted(missing_cols)} (expected make_copy_neutral_syn_counts.py output)")
+    SC = D[["binID"]].merge(SC, on="binID", how="left")
+    in_table = SC["n_neutral"].notna().to_numpy()
+    enough = (SC["n_neutral"] >= a.min_neutral_patients).to_numpy()
+    n_before = int(syn_ok.sum())
+    syn_ok = syn_ok & in_table & enough
+    log(f"--syn_counts {a.syn_counts}, column {a.syn_count_column}: syn rows {n_before} -> {int(syn_ok.sum())} "
+        f"(dropped {int((~in_table & (D['cds_bp'] >= a.min_exonic_bp)).sum())} bins absent from the table, and bins "
+        f"with < {a.min_neutral_patients} copy-neutral patients); pipeline mut_n_syn on these rows "
+        f"{D.loc[syn_ok, 'mut_n_syn'].sum():.0f}, table syn_all {SC.loc[syn_ok, 'syn_all'].sum():.0f}, "
+        f"syn_neutral {SC.loc[syn_ok, 'syn_neutral'].sum():.0f}")
+    D["syn_used"] = SC[a.syn_count_column].to_numpy(float)
+    if a.syn_count_column == "syn_neutral":
+        # only n_neutral of the n_cases patients can contribute events: exposure scaled by that share
+        D["syn_exposure"] = D["wsites_syn"] * (SC["n_neutral"] / SC["n_cases"]).to_numpy()
+rows.append(pd.DataFrame({"bin": np.where(syn_ok)[0], "layer": "syn", "y": D.loc[syn_ok, "syn_used"].to_numpy(),
+                          "exposure": D.loc[syn_ok, "syn_exposure"].to_numpy()}))
 cna_ok = D["probe_density"] > 0
 log(f"CNA rows: {int(cna_ok.sum())} of {len(D)} bins (probe density > 0); exposure = {n_patients} patients x probes")
 for layer in ("cna_gain", "cna_loss"):
@@ -249,7 +307,7 @@ if a.thin_layer is not None:
     R.loc[m_thin, "exposure"] = R.loc[m_thin, "exposure"] * a.thin_frac   # keeps the fitted rate on the full scale
     log(f"THINNING: {a.thin_layer} counts kept with probability {a.thin_frac} (seed {a.thin_seed}): "
         f"{R.loc[m_thin, 'y_full'].sum():.0f} -> {R.loc[m_thin, 'y'].sum():.0f} events for fitting; scoring on the full counts")
-D[["binID", "mut_n_syn", "wsites_syn", "cna_gain", "cna_loss", "probe_density"]].to_csv(
+D[["binID", "mut_n_syn", "wsites_syn", "syn_used", "syn_exposure", "cna_gain", "cna_loss", "probe_density"]].to_csv(
     f"{a.out_dir}/layer_counts.tsv", sep="\t", index=False)
 for layer in LAYERS:
     m = R["layer"] == layer
@@ -407,35 +465,55 @@ def penalised_objective(y, eta, w, delta, beta, lams, beta_ridge):
 
 
 def axis_eta(X, off, lidx, alpha, gamma, delta, beta):
-    return off + alpha[lidx] + gamma[lidx] * (X @ beta) + np.sum(X * delta[lidx], axis=1)
+    """NOTE (04/12/2026): rank K. beta: features x K, gamma: layers x K (K = 1: the previous model)."""
+    return off + alpha[lidx] + np.sum(gamma[lidx] * (X @ beta), axis=1) + np.sum(X * delta[lidx], axis=1)
+
+
+def normalise_axes(X, beta, gamma):
+    """NOTE (04/12/2026): identifiability of K axes; only the products gamma_l . s_i are identified.
+    (a) whiten: the axes s = X beta become uncorrelated with sd 1 (gamma takes the inverse transform);
+    (b) rotate: SVD of gamma, so the gamma columns are orthogonal and ordered by size (axis 1 = largest);
+    (c) sign: gamma of layer 0 (syn when present) >= 0 on every axis.
+    For K = 1 this is exactly the previous rule: s / sd(s), gamma x sd(s), gamma_syn > 0."""
+    S = X @ beta
+    Sc = S - S.mean(axis=0)
+    cov = Sc.T @ Sc / len(Sc)
+    vals, vecs = np.linalg.eigh(cov)
+    vals = np.clip(vals, 1e-24, None)
+    whiten = vecs @ np.diag(1 / np.sqrt(vals)) @ vecs.T          # cov^(-1/2), symmetric
+    unwhiten = vecs @ np.diag(np.sqrt(vals)) @ vecs.T            # cov^(1/2) = inverse of whiten
+    beta, gamma = beta @ whiten, gamma @ unwhiten
+    _, _, vt = np.linalg.svd(gamma, full_matrices=False)
+    beta, gamma = beta @ vt.T, gamma @ vt.T                       # orthogonal rotation: products unchanged
+    flip = np.where(gamma[0] < 0, -1.0, 1.0)
+    return beta * flip, gamma * flip
 
 
 def fit_axis_once(X, y, off, lidx, w, lams, beta_ridge, beta_start, max_rounds, tol=1e-8):
-    """Alternating fit from one start of beta. Returns (params dict, penalised objective, converged).
-    NOTE (04/12/2026): beta_ridge (tuned) replaces the fixed CORE_RIDGE; max_rounds from --axis_max_rounds."""
-    L = len(lams)
-    beta = beta_start / max(np.std(X @ beta_start), 1e-12)
+    """Alternating fit from one start of beta (features x K). Returns (params dict, penalised objective, converged).
+    NOTE (04/12/2026): beta_ridge (tuned) replaces the fixed CORE_RIDGE; max_rounds from --axis_max_rounds.
+    NOTE (04/12/2026): rank K (--axis_rank); K = 1 reproduces the previous fit."""
+    L, K = len(lams), beta_start.shape[1]
     alpha = np.array([np.log(max(y[lidx == l].sum(), 1e-12) / np.exp(off[lidx == l]).sum()) for l in range(L)])
-    gamma, delta = np.zeros(L), np.zeros((L, X.shape[1]))
+    beta, _ = normalise_axes(X, beta_start, np.ones((L, K)))
+    gamma, delta = np.zeros((L, K)), np.zeros((L, X.shape[1]))
     obj_prev = -np.inf
     for _ in range(max_rounds):
-        # (1) beta fixed: one GLM per layer, columns [intercept, s, features]; only delta_l is penalised (lambda_l).
-        # Same per-layer weight as the stacked fit, so lambda_l is on the same scale as the pooled lambda.
-        s_axis = X @ beta
+        # (1) beta fixed: one GLM per layer, columns [intercept, s_1..s_K, features]; only delta_l is penalised
+        # (lambda_l). Same per-layer weight as the stacked fit, so lambda_l is on the same scale as the pooled lambda.
+        s_axes = X @ beta
         for l in range(L):
             m = lidx == l
-            Z = np.column_stack([np.ones(m.sum()), s_axis[m], X[m]])
-            pen = np.concatenate([[0.0, 0.0], np.full(X.shape[1], lams[l])])
-            b = fit_poisson(Z, y[m], off[m], w[m], pen, b_init=np.concatenate([[alpha[l], gamma[l]], delta[l]]))
-            alpha[l], gamma[l], delta[l] = b[0], b[1], b[2:]
-        # (2) alpha, gamma, delta fixed: beta on all rows; d eta / d beta = gamma_l x_i
+            Z = np.column_stack([np.ones(m.sum()), s_axes[m], X[m]])
+            pen = np.concatenate([np.zeros(1 + K), np.full(X.shape[1], lams[l])])
+            b = fit_poisson(Z, y[m], off[m], w[m], pen, b_init=np.concatenate([[alpha[l]], gamma[l], delta[l]]))
+            alpha[l], gamma[l], delta[l] = b[0], b[1:1 + K], b[1 + K:]
+        # (2) alpha, gamma, delta fixed: beta on all rows; d eta / d beta_k = gamma_lk x_i (one block per axis)
         off_b = off + alpha[lidx] + np.sum(X * delta[lidx], axis=1)
-        beta = fit_poisson(X * gamma[lidx][:, None], y, off_b, w, np.full(X.shape[1], beta_ridge), b_init=beta)
-        # identifiability: sd(s) = 1 (gamma takes the scale), gamma_syn > 0 (layer 0 = syn)
-        sd_s = max(np.std(X @ beta), 1e-12)
-        beta, gamma = beta / sd_s, gamma * sd_s
-        if gamma[0] < 0:
-            beta, gamma = -beta, -gamma
+        Zb = np.hstack([X * gamma[lidx, k][:, None] for k in range(K)])
+        b = fit_poisson(Zb, y, off_b, w, np.full(X.shape[1] * K, beta_ridge), b_init=beta.flatten(order="F"))
+        beta = b.reshape(X.shape[1], K, order="F")
+        beta, gamma = normalise_axes(X, beta, gamma)
         obj = penalised_objective(y, axis_eta(X, off, lidx, alpha, gamma, delta, beta), w, delta, beta, lams,
                                   beta_ridge)
         if abs(obj - obj_prev) < tol * (abs(obj) + 1):
@@ -445,15 +523,21 @@ def fit_axis_once(X, y, off, lidx, w, lams, beta_ridge, beta_start, max_rounds, 
 
 
 def fit_axis(X, y, off, lidx, w, setting):
-    """setting = (lambda_syn, lambda_gain, lambda_loss, beta_ridge). 3 starts (beta = ridge fit of each layer alone),
-    keep the best penalised training objective."""
+    """setting = (one lambda per layer in lidx, beta_ridge). One start per layer (beta = ridge fit of each layer alone;
+    with K axes, axis k starts from the fit of layer l + k, cyclically), keep the best penalised training objective.
+    NOTE (04/12/2026): any number of layers (the yardstick fits the axis on a subset) and rank --axis_rank."""
     lams, beta_ridge = setting[:-1], setting[-1]
-    best, n_not_conv = None, 0
-    for l in range(len(lams)):
+    L, K = len(lams), a.axis_rank
+    alone = []
+    for l in range(L):
         m = lidx == l
         Z = np.column_stack([np.ones(m.sum()), X[m]])
         b = fit_poisson(Z, y[m], off[m], np.ones(m.sum()), np.concatenate([[0.0], np.full(X.shape[1], 100.0)]))
-        params, obj, conv = fit_axis_once(X, y, off, lidx, w, lams, beta_ridge, b[1:], a.axis_max_rounds)
+        alone.append(b[1:])
+    best, n_not_conv = None, 0
+    for l in range(L):
+        start = np.column_stack([alone[(l + k) % L] for k in range(K)])
+        params, obj, conv = fit_axis_once(X, y, off, lidx, w, lams, beta_ridge, start, a.axis_max_rounds)
         n_not_conv += not conv
         if best is None or obj > best[1]:
             best = (params, obj)
@@ -483,14 +567,15 @@ def evaluate_axis(setting):
     setting = tuple(setting)
     if setting in axis_tried:
         return axis_tried[setting][2]
-    mu, n_not_conv = np.full(len(R), np.nan), 0
+    mu, n_not_conv, fold_params = np.full(len(R), np.nan), 0, []
     for fd in folds:
         params, nnc = fit_axis(fd["Xtr"], fd["ytr"], fd["offtr"], fd["ltr"], fd["w"], setting)
         n_not_conv += nnc
+        fold_params.append(params)      # NOTE (04/12/2026): kept for the yardstick (axis_only)
         mu[fd["te"]] = np.exp(axis_eta(fd["Xte"], fd["offte"], fd["lte"], params["alpha"], params["gamma"],
                                        params["delta"], params["beta"]))
     dexp = [1 - deviance_poisson(y_rows[m], mu[m]) / dn for m, dn in zip(layer_masks, dev_null_layer)]
-    axis_tried[setting] = (mu, dexp, float(np.mean(dexp)))
+    axis_tried[setting] = (mu, dexp, float(np.mean(dexp)), fold_params)
     log(f"  axis_partial lambdas {setting[:-1]}, beta ridge {setting[-1]:g}: dev explained {np.round(dexp, 4).tolist()}, mean {np.mean(dexp):.4f}"
         + (f"; {n_not_conv} starts not converged" if n_not_conv else ""))
     return axis_tried[setting][2]
@@ -527,6 +612,42 @@ pd.DataFrame([dict(cohort=a.cohort, **{f"lambda_{layer}": lam for layer, lam in 
 log(f"axis_partial: chosen lambdas {dict(zip(LAYERS, AXIS_LAMBDAS))}, beta ridge {AXIS_LAMBDAS[-1]:g} "
     f"({len(axis_tried)} settings tried)")
 
+
+# ======================================== yardstick: axis_transfer and axis_only (NOTE 04/12/2026) ==================
+def fit_on_axes(S_tr, y_tr, off_tr, S_te, off_te):
+    """Target layer on given axes only: intercept + gamma (one per axis), unpenalised, NO module. Held-out mean."""
+    Z_tr = np.column_stack([np.ones(len(S_tr)), S_tr])
+    b = fit_poisson(Z_tr, y_tr, off_tr, np.ones(len(S_tr)), np.zeros(Z_tr.shape[1]))
+    return np.exp(off_te + np.column_stack([np.ones(len(S_te)), S_te]) @ b)
+
+
+held["axis_transfer"], held["axis_only"] = np.full(len(R), np.nan), np.full(len(R), np.nan)
+chosen_fold_params = axis_tried[AXIS_LAMBDAS][3]
+n_not_conv_transfer = 0
+for fd, params in zip(folds, chosen_fold_params):
+    te_rows = np.where(fd["te"])[0]
+    for l in range(len(LAYERS)):
+        mtr, mte = fd["ltr"] == l, fd["lte"] == l
+        if not mte.any():
+            continue
+        # axis_only: the full fit's axes, the layer's module dropped, alpha_l and gamma_l refitted
+        held["axis_only"][te_rows[mte]] = fit_on_axes(fd["Xtr"][mtr] @ params["beta"], fd["ytr"][mtr], fd["offtr"][mtr],
+                                                      fd["Xte"][mte] @ params["beta"], fd["offte"][mte])
+        # axis_transfer: axes fitted on the other layers only (their chosen lambdas, same beta ridge and weighting)
+        others = fd["ltr"] != l
+        other_layers = [k for k in range(len(LAYERS)) if k != l]
+        lidx_o = np.searchsorted(other_layers, fd["ltr"][others])          # re-index 0..L-2
+        setting_o = tuple(AXIS_LAMBDAS[k] for k in other_layers) + (AXIS_LAMBDAS[-1],)
+        w_o = layer_weights(lidx_o, len(other_layers), fd["ytr"][others])
+        params_o, nnc = fit_axis(fd["Xtr"][others], fd["ytr"][others], fd["offtr"][others], lidx_o, w_o, setting_o)
+        n_not_conv_transfer += nnc
+        held["axis_transfer"][te_rows[mte]] = fit_on_axes(fd["Xtr"][mtr] @ params_o["beta"], fd["ytr"][mtr],
+                                                          fd["offtr"][mtr], fd["Xte"][mte] @ params_o["beta"],
+                                                          fd["offte"][mte])
+if n_not_conv_transfer:
+    log(f"  WARNING: yardstick axis_transfer: {n_not_conv_transfer} starts not converged")
+MODELS = MODELS + ["axis_transfer", "axis_only"]
+
 out_rows = []
 for layer in LAYERS:
     m = (R["layer"] == layer).to_numpy()
@@ -550,6 +671,19 @@ for layer in LAYERS:
                         core_only=t["core_only"], axis_partial=t["axis_partial"],
                         axis_minus_alone=t["axis_partial"] - t[best_alone]))   # NOTE (04/12/2026): axis_partial
 log("best alone vs best pooled:\n" + pd.DataFrame(summary).round(4).to_string(index=False))
+# NOTE (04/12/2026): yardstick = share of the layer's own background (best alone) carried by the shared axis
+yard = []
+for row in summary:
+    t = T[T["layer"] == row["layer"]].set_index("model")["dev_explained"]
+    yard.append(dict(cohort=a.cohort, layer=row["layer"], axis_rank=a.axis_rank, best_alone=row["best_alone"],
+                     dev_expl_alone=row["dev_expl_alone"], dev_expl_axis_partial=t["axis_partial"],
+                     dev_expl_axis_transfer=t["axis_transfer"], dev_expl_axis_only=t["axis_only"],
+                     share_axis_transfer=t["axis_transfer"] / row["dev_expl_alone"],
+                     share_axis_only=t["axis_only"] / row["dev_expl_alone"]))
+YS = pd.DataFrame(yard)
+YS.to_csv(f"{a.out_dir}/yardstick.tsv", sep="\t", index=False)
+log("YARDSTICK (share = dev explained / dev explained of the best alone fit; no module for the target layer):\n"
+    + YS.drop(columns=["cohort"]).round(4).to_string(index=False))
 
 # NOTE (04/12/2026): per held-out chromosome deviances and per-row predictions
 chr_rows = []
@@ -600,23 +734,32 @@ log("module size ||delta_l|| / ||beta_core|| (full data):\n" +
 params, n_not_conv = fit_axis(Xz, y, off, lidx, w, AXIS_LAMBDAS)
 if n_not_conv:
     log(f"  WARNING: full-data axis_partial: {n_not_conv} starts not converged")
-s_full = Xz @ params["beta"]
+S_full = Xz @ params["beta"]          # NOTE (04/12/2026): bins x K axes
 par_rows = []
 for l, layer in enumerate(LAYERS):
-    norm_axis = abs(params["gamma"][l]) * np.linalg.norm(params["beta"])
+    # norm of the layer's axis part, i.e. of the per-feature effects beta . gamma_l (K = 1: |gamma_l| ||beta||)
+    norm_axis = np.linalg.norm(params["beta"] @ params["gamma"][l])
     par_rows.append(dict(cohort=a.cohort, layer=layer, lambda_layer=AXIS_LAMBDAS[l], beta_ridge=AXIS_LAMBDAS[-1],
-                         alpha=params["alpha"][l],
-                         gamma=params["gamma"][l], norm_delta=np.linalg.norm(params["delta"][l]),
+                         alpha=params["alpha"][l], gamma=params["gamma"][l, 0],
+                         **{f"gamma_{k + 1}": params["gamma"][l, k] for k in range(1, a.axis_rank)},
+                         norm_delta=np.linalg.norm(params["delta"][l]),
                          delta_over_axis=np.linalg.norm(params["delta"][l]) / max(norm_axis, 1e-12)))
 AP = pd.DataFrame(par_rows)
 AP.to_csv(f"{a.out_dir}/axis_parameters.tsv", sep="\t", index=False)
-AC = pd.DataFrame({"cohort": a.cohort, "feature": FEATS, "beta": params["beta"],
-                   "spearman_s_feature": [pd.Series(s_full).corr(pd.Series(Xz[:, j]), method="spearman")
-                                          for j in range(n_feat)],
+
+
+def spearman_with_features(s):
+    return [pd.Series(s).corr(pd.Series(Xz[:, j]), method="spearman") for j in range(n_feat)]
+
+
+AC = pd.DataFrame({"cohort": a.cohort, "feature": FEATS, "beta": params["beta"][:, 0],
+                   "spearman_s_feature": spearman_with_features(S_full[:, 0]),
+                   **{f"beta_{k + 1}": params["beta"][:, k] for k in range(1, a.axis_rank)},
+                   **{f"spearman_s{k + 1}_feature": spearman_with_features(S_full[:, k]) for k in range(1, a.axis_rank)},
                    **{f"delta_{layer}": params["delta"][l] for l, layer in enumerate(LAYERS)}})
 AC.sort_values("beta", key=np.abs, ascending=False).to_csv(f"{a.out_dir}/axis_coefficients.tsv", sep="\t", index=False)
 log("axis_partial, full data (gamma: sign and strength per layer; delta_over_axis: departure from the signed axis):\n"
     + AP.round(4).to_string(index=False))
 log("axis loadings, top 10 by |beta|:\n" + AC.reindex(AC["beta"].abs().sort_values(ascending=False).index)
     .head(10)[["feature", "beta", "spearman_s_feature"]].round(3).to_string(index=False))
-log(f"written {a.out_dir}/heldout_deviance.tsv, heldout_deviance_by_chr.tsv, heldout_predictions.tsv.gz, module_size.tsv, coefficients.tsv, layer_counts.tsv, heldout_deviance_axis.tsv, axis_parameters.tsv, axis_coefficients.tsv, log.txt")
+log(f"written {a.out_dir}/heldout_deviance.tsv, heldout_deviance_by_chr.tsv, heldout_predictions.tsv.gz, module_size.tsv, coefficients.tsv, layer_counts.tsv, heldout_deviance_axis.tsv, axis_parameters.tsv, axis_coefficients.tsv, yardstick.tsv, log.txt")
