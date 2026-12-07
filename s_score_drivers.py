@@ -39,6 +39,20 @@ Usage (cluster, pilot env, repository root)
       --exposure_file analyses/v4/BRCA/20000bp/context_weighted_sites_pooled/bin_weighted_sites.tsv \
       --chained_dir analyses/v4/BRCA/20000bp/chained_identity_wsites_n2000 \
       --out_dir analyses/v4/BRCA/20000bp/s_score_drivers
+NOTE (07/12/2026, Gab: "do E_O using only O predictors vs E_OS"): --bg_labels <dir> replaces the n2000 background (fitted
+  on synonymous counts with ALL features) by a background refitted here on the O-set only:
+    O-set     features with bg_sig_tuned = True in <dir>/<contrast>/tuned_labels.tsv (tune_bg_threshold_identity.py,
+              02/12: background shadow threshold tuned by the 1-SE rule on held-out synonymous deviance; Gab 07/12: tuned
+              set, not the max-of-shadows labels)
+    S layer   the S features (BH < --fdr) MINUS those in the O-set (Gab 07/12: a feature in both sets stays in the
+              background only)
+    refit     XGBoost Poisson on synonymous counts, offset log(wsites_syn) + fold mean, the same bins (those of the n2000
+              run), folds (INTERLEAVED_KFOLD_IDXS, --block_bins, buffer rule), XGBoost settings and seeds as the pilot;
+              out-of-fold log-rate per site averaged over seeds (as background_lograte of the pilot). No shadow columns
+              (the pilot's background also had the shadows as columns, so an all-features refit is close to, not
+              identical with, the n2000 background: logged as a check, see --bg_check_all).
+  Everything downstream (E_O, S layer, scores, outputs) is unchanged; background_lograte_<class> in s_score_bins.tsv.gz
+  is then the O-only background.
 """
 import argparse, os, sys, time, warnings
 import numpy as np, pandas as pd
@@ -56,6 +70,16 @@ p_.add_argument("--fdr", type=float, default=0.2, help="S features: p_sel_bh < f
 p_.add_argument("--contrasts", nargs="+", default=["mut_mis", "mut_trunc"])
 p_.add_argument("--n_label_shifts", type=int, default=1000)
 p_.add_argument("--seed", type=int, default=1)
+p_.add_argument("--bg_labels", default=None,
+                help="NOTE (07/12/2026): bg_threshold_tuning folder; refit the background on its tuned O-set (see header)")
+p_.add_argument("--bg_check_all", action="store_true",
+                help="NOTE (07/12/2026): also refit with all features and log the agreement with the n2000 background")
+p_.add_argument("--block_bins", type=int, default=100, help="as the n2000 runs")
+p_.add_argument("--n_splits", type=int, default=5)
+p_.add_argument("--max_buffer_bins", type=int, default=2)
+p_.add_argument("--n_trees", type=int, default=300)
+p_.add_argument("--bg_seeds", type=int, nargs="+", default=[1, 2, 3])
+p_.add_argument("--n_jobs", type=int, default=2)
 a = p_.parse_args()
 os.makedirs(a.out_dir, exist_ok=True)
 t0 = time.time()
@@ -69,10 +93,11 @@ TOP_FRACS = [0.10, 0.05]
 # ------------------------------- data, with the same NA rules as pilot_interaction_identity.py -------------------------
 D = pd.read_csv(a.dataset, sep="\t", dtype={"binID": str})
 W = pd.read_csv(a.exposure_file, sep="\t", dtype={"binID": str})
-missing = [c for c in ["binID"] + list(SITES_COL.values()) if c not in W.columns]
+# NOTE (07/12/2026): wsites_syn added (exposure of the O-only background refit, --bg_labels)
+missing = [c for c in ["binID", "wsites_syn"] + list(SITES_COL.values()) if c not in W.columns]
 if missing:
     sys.exit(f"ERROR: {a.exposure_file} lacks {missing} (expected bin_weighted_sites.tsv of context_weighted_sites.py)")
-D = D.merge(W[["binID"] + list(SITES_COL.values())], on="binID", how="left")
+D = D.merge(W[["binID", "wsites_syn"] + list(SITES_COL.values())], on="binID", how="left")
 D["chr"] = D["binID"].str.split("_").str[0]
 D["idx"] = D["binID"].str.split("_").str[1].astype(int)
 # --gene_na_to_zero (used by the n2000 runs): same column list as the pilot
@@ -130,6 +155,57 @@ def loco_score(y, Z, log_offset, chroms):
     return score, full
 
 
+# NOTE (07/12/2026): O-only background refit (--bg_labels), same procedure as pilot_interaction_identity.py
+XGB_PARAMS = dict(max_depth=5, eta=0.05, subsample=0.8, colsample_bytree=0.8, min_child_weight=10, tree_method="hist")
+
+
+def corr_len(v, max_lag=3000):
+    """Lag at which the autocorrelation drops below 0.5 (buffer rule of the pilot)."""
+    v = v - v.mean(); var = np.dot(v, v)
+    if var == 0: return 1
+    for lag in range(1, min(max_lag, len(v) - 1)):
+        if np.dot(v[:-lag], v[lag:]) / var < 0.5: return lag
+    return max_lag
+
+
+def refit_background(d, feats, y_con, s_con):
+    """Out-of-fold background log-rate per site on synonymous counts with these features, mean over --bg_seeds."""
+    import xgboost as xgb
+    sys.path.insert(0, os.getcwd())
+    try:
+        from workflow.scripts.helpers.INTERLEAVED_KFOLD_IDXS import INTERLEAVED_KFOLD_IDXS
+    except ImportError:
+        sys.exit("ERROR: workflow/scripts/helpers/INTERLEAVED_KFOLD_IDXS.py is needed: run from the repository root")
+    chroms = d["chr"].to_numpy()
+    rate = y_con / s_con
+    buffer = min(int(np.median([corr_len(rate[chroms == c]) for c in np.unique(chroms)])), a.max_buffer_bins)
+    folds = list(INTERLEAVED_KFOLD_IDXS(d.index.to_numpy(), a.n_splits, a.block_bins, buffer,
+                                        MIN_TRAIN_FRACTION=0.05).values())
+    y_syn = d["mut_n_syn"].to_numpy(float); s_syn = d["wsites_syn"].to_numpy(float)
+    if np.isnan(y_syn).any() or (s_syn <= 0).any():
+        sys.exit("ERROR: NA synonymous counts or non-positive wsites_syn in the model bins")
+    X = d[feats].to_numpy(float)
+    per_seed = []
+    for seed in a.bg_seeds:
+        lograte = np.full(len(d), np.nan)
+        for tr, te in folds:
+            syn_mean = np.log(max(y_syn[tr].sum(), 1e-12) / s_syn[tr].sum())
+            params = dict(XGB_PARAMS, objective="count:poisson", nthread=a.n_jobs, seed=seed)
+            booster = xgb.train(params, xgb.DMatrix(X[tr], label=y_syn[tr], base_margin=np.log(s_syn[tr]) + syn_mean),
+                                num_boost_round=a.n_trees)
+            lograte[te] = booster.predict(xgb.DMatrix(X[te], base_margin=np.full(len(te), syn_mean)), output_margin=True)
+        if np.isnan(lograte).any():
+            sys.exit("ERROR: some bins are in no test fold of the background refit")
+        per_seed.append(lograte)
+    lograte = np.mean(per_seed, axis=0)
+    pred = s_syn * np.exp(lograte)
+    const = s_syn * y_syn.sum() / s_syn.sum()
+    dev = lambda mu: 2 * np.sum(np.where(y_syn > 0, y_syn * np.log(np.where(y_syn > 0, y_syn, 1) / mu), 0) - (y_syn - mu))
+    log(f"  background refit: {len(feats)} features, {len(folds)} folds, buffer {buffer}, seeds {a.bg_seeds}; held-out "
+        f"deviance explained on synonymous {1 - dev(pred) / dev(const):.4f}")
+    return lograte
+
+
 # ------------------------------------------------- per class -------------------------------------------------------
 bins_tabs, coef_rows, scores = {}, [], {}
 for contrast in a.contrasts:
@@ -157,8 +233,35 @@ for contrast in a.contrasts:
     sites = d[SITES_COL[contrast]].to_numpy(float)
     if np.isnan(y).any() or (sites <= 0).any() or np.isnan(sites).any():
         sys.exit(f"ERROR: {contrast}: NA counts or non-positive sites in the bins of the n2000 run (other exposure file?)")
-    log_EO = np.log(sites) + M["background_lograte"].to_numpy(float)
+    bg_lograte = M["background_lograte"].to_numpy(float)
     chroms = d["chr"].to_numpy()
+    if a.bg_labels:   # NOTE (07/12/2026): O-only background and S layer without the O-set features
+        order_ok = (pd.Series(chroms).map(lambda v: int(v) if str(v).isdigit() else 100 + ord(str(v)[0])).diff().fillna(0) >= 0).all()
+        if not order_ok:
+            sys.exit(f"ERROR: bins of {f_mult} are not in genome order: folds would differ from the pilot's")
+        f_tl = f"{a.bg_labels}/{contrast}/tuned_labels.tsv"
+        if not os.path.exists(f_tl):
+            sys.exit(f"ERROR: {f_tl} not found (tune_bg_threshold_identity.py output expected)")
+        TL = pd.read_csv(f_tl, sep="\t", index_col=0)
+        O_set = sorted(TL.index[TL["bg_sig_tuned"].astype(bool)])
+        missing_O = [f for f in O_set if f not in D.columns]
+        if missing_O:
+            sys.exit(f"ERROR: O-set features {missing_O} of {f_tl} are not dataset columns")
+        moved = [f for f in S_feats if f in O_set]
+        S_feats = [f for f in S_feats if f not in O_set]
+        log(f"{contrast}: O-set (tuned) {len(O_set)} features {O_set}; S features also in the O-set, kept in the "
+            f"background only: {moved}")
+        if not S_feats:
+            log(f"{contrast}: no S feature left after removing the O-set: class skipped")
+            continue
+        if a.bg_check_all:
+            all_feats = [c for c in TL.index if c in D.columns]
+            lr_all = refit_background(d, all_feats, y, sites)
+            log(f"  check: all-features refit vs n2000 background log-rate: Pearson r {np.corrcoef(lr_all, bg_lograte)[0, 1]:.4f}, "
+                f"median |diff| {np.median(np.abs(lr_all - bg_lograte)):.4f}")
+        bg_lograte = refit_background(d, O_set, y, sites)
+        M["background_lograte"] = bg_lograte
+    log_EO = np.log(sites) + bg_lograte
     n_na = {f: int(d[f].isna().sum()) for f in S_feats if d[f].isna().any()}
     Z = np.column_stack([rank_normal(d[f].to_numpy(float)) for f in S_feats])
     log(f"{contrast}: {len(d)} bins, {int(y.sum())} events; S features (BH < {a.fdr}, no shadow bar): {S_feats}"
