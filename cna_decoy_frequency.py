@@ -31,13 +31,31 @@ Decoy frequency (per version) = mean over rounds of (distinct patients with a de
 NULL CHECK: decoy round 0 of the genome version is treated as if it were the real data ("pseudo-real") and compared
 with the mean of rounds 1..N-1: its ratio should be flat around 1 along the genome (no structure from the procedure).
 
+NOTE (09/12/2026, Gab: "add it, with a floor and patients per bin") - PER-PATIENT WEIGHTED SCORE, per version:
+  wscore(bin) = (1 / P) x sum over patients p of  real_p(bin) / max(decoy_p(bin), floor)
+    real_p(bin)   1 if patient p has a real segment touching the bin (segments merged within patient), else 0
+    decoy_p(bin)  fraction of decoy rounds in which p's decoys touch the bin (p's own chance of hitting it by chance)
+    floor         1 / (number of decoy rounds): the smallest non-zero value the rounds can resolve (a real hit where
+                  no decoy of p ever landed weighs n_rounds, not infinity)
+    P             patients with at least one segment of the type (the score is ~1 under the null, like the ratio)
+  The division happens per patient BEFORE pooling, so an event of a patient with few / short events weighs more than
+  one of a patient with many (the pooled ratio real_freq / decoy_freq loses this: its denominator is almost flat).
+  n_patients_hit  patients with a real segment touching the bin (= real_freq x patients in the manifest)
+  n_eff_<version> effective number of contributing patients, (sum w)^2 / sum w^2 over the patients that hit the bin
+                  (= n_patients_hit when all weigh the same; ~1 when one patient dominates the score)
+  NULL CHECK as above: pseudo_wscore = the score of round 0 (pseudo-real) against rounds 1..N-1, floor 1 / (N - 1).
+  Memory: per-patient decoy counts are kept as patients x bins int16 arrays (about 0.3 GB each at 20 kb, BRCA; four of
+  them at once), the scores are computed in chunks of bins.
+
 Inputs  (cluster, repository root)
   resources/GDC/CNAs/{ampl,del}/<GDC>_50_0.2.bed, resources/GDC/CNAs/<GDC>_manifest,
   resources/backbone/hg38_binned_20000_0.mask.filtered.sorted.bed, resources/reference_data/centromeres/hg38.bed,
   data/num_overlaps/CNAs/{ampl,del}/hg38_binned_20000_0_<GDC>_50_0.2 (check only)
 Outputs analyses/v4/<C>/20000bp/cna_decoy/
   <type>_decoy_frequency.tsv.gz  binID, chr, start, end, real_freq, decoy_freq_genome, decoy_freq_samechr,
-                                 pseudo_real_freq, decoy_freq_genome_rest (rounds 1..N-1, for the null check)
+                                 pseudo_real_freq, decoy_freq_genome_rest (rounds 1..N-1, for the null check),
+                                 NOTE (09/12/2026): n_patients_hit, wscore_genome, wscore_samechr, n_eff_genome,
+                                 n_eff_samechr, pseudo_wscore (see the per-patient weighted score above)
   segment_scales.tsv             segments per type and scale
 Usage   python cna_decoy_frequency.py --cohort BRCA [--n_rounds 100] [--whole_frac 0.9] [--seed 1]
         (repository root, pilot env; single process, a few minutes)
@@ -98,8 +116,9 @@ class Layout:
 
 
 # ---------------------------------------------------------------- frequency from intervals
-def patient_frequency(pid, i0, i1, n_bins, n_patients):
-    """Distinct patients per bin: intervals (global bin indices, inclusive) are merged within patient, then counted."""
+def merge_within_patient(pid, i0, i1, n_bins):
+    """Intervals (global bin indices, inclusive) merged within patient: patient, start, end of each merged interval.
+    NOTE (09/12/2026): split out of patient_frequency (unchanged logic) to reuse it for the per-patient score."""
     keep = i0 <= i1
     pid, i0, i1 = pid[keep], i0[keep].astype(np.int64), i1[keep].astype(np.int64)
     off = pid.astype(np.int64) * (n_bins + 2)                   # separate patients on one axis
@@ -115,10 +134,46 @@ def patient_frequency(pid, i0, i1, n_bins, n_patients):
     np.maximum.at(me, grp, e)
     p = (ms // (n_bins + 2))
     ms, me = ms - p * (n_bins + 2), me - p * (n_bins + 2)
+    return p, ms, me
+
+
+def patient_frequency(pid, i0, i1, n_bins, n_patients):
+    """Distinct patients per bin: intervals (global bin indices, inclusive) are merged within patient, then counted."""
+    p, ms, me = merge_within_patient(pid, i0, i1, n_bins)
     diff = np.zeros(n_bins + 1, np.int64)
     np.add.at(diff, ms, 1)
     np.add.at(diff, me + 1, -1)
     return np.cumsum(diff)[:n_bins] / n_patients
+
+
+def add_patient_coverage(diff, pid, i0, i1, n_bins):
+    """NOTE (09/12/2026): adds one round of per-patient coverage (0/1 per patient x bin, merged intervals) to the
+    patients x (bins + 1) difference array; cumsum along the bins at the end gives rounds touched per patient x bin."""
+    p, ms, me = merge_within_patient(pid, i0, i1, n_bins)
+    np.add.at(diff, (p, ms), 1)
+    np.add.at(diff, (p, me + 1), -1)
+
+
+def weighted_score(hit_diff, count_diff, n_rounds, n_bins, chunk=20000):
+    """NOTE (09/12/2026): per-patient weighted score, patients per bin and effective patients (see header).
+    hit_diff: patients x (bins + 1) difference array of the 'real' coverage (0/1); count_diff: same for the decoy
+    rounds (counts out of n_rounds)."""
+    hit = np.cumsum(hit_diff, axis=1, dtype=np.int16)[:, :n_bins]
+    cnt = np.cumsum(count_diff, axis=1, dtype=np.int16)[:, :n_bins]
+    if hit.min() < 0 or hit.max() > 1 or cnt.min() < 0 or cnt.max() > n_rounds:
+        sys.exit("ERROR: per-patient coverage out of range (hit must be 0/1, decoy counts 0..n_rounds): bug in the "
+                 "interval merging")
+    n_pat = hit.shape[0]
+    floor = 1.0 / n_rounds
+    score, n_hit, n_eff = np.zeros(n_bins), np.zeros(n_bins, np.int64), np.full(n_bins, np.nan)
+    for a in range(0, n_bins, chunk):
+        sl = slice(a, min(a + chunk, n_bins))
+        w = hit[:, sl] / np.maximum(cnt[:, sl] / n_rounds, floor)            # 0 where the patient does not hit
+        sw, sw2 = w.sum(axis=0), (w ** 2).sum(axis=0)
+        score[sl] = sw / n_pat
+        n_hit[sl] = hit[:, sl].sum(axis=0)
+        n_eff[sl] = np.where(sw2 > 0, sw ** 2 / np.where(sw2 > 0, sw2, 1), np.nan)
+    return score, n_hit, n_eff
 
 
 # ---------------------------------------------------------------- segments
@@ -237,21 +292,43 @@ def main():
 
         acc = {"genome": np.zeros(L.n), "samechr": np.zeros(L.n)}
         pseudo = None
+        # NOTE (09/12/2026): per-patient coverage for the weighted score (patients with >= 1 segment of the type)
+        n_act = int(pid.max()) + 1
+        real_diff = np.zeros((n_act, L.n + 1), np.int16)
+        add_patient_coverage(real_diff, pid, seg["i0"].to_numpy(), seg["i1"].to_numpy(), L.n)
+        pp_diff = {"genome": np.zeros((n_act, L.n + 1), np.int16), "samechr": np.zeros((n_act, L.n + 1), np.int16)}
+        pseudo_diff = np.zeros((n_act, L.n + 1), np.int16)
         for r in range(args.n_rounds):
             for version in ["genome", "samechr"]:
                 a, b = place_decoys(seg, L, rng, version)
                 fr = patient_frequency(pid, a, b, L.n, n_patients)
                 if version == "genome" and r == 0:
                     pseudo = fr                                     # null check: round 0 = pseudo-real
+                    add_patient_coverage(pseudo_diff, pid, a, b, L.n)
                 else:
                     acc[version] += fr
+                    add_patient_coverage(pp_diff[version], pid, a, b, L.n)
             if (r + 1) % 10 == 0:
                 print(f"   {typ}: {r + 1} rounds", flush=True)
         dec_genome_rest = acc["genome"] / (args.n_rounds - 1)
         dec_genome = (acc["genome"] + pseudo) / args.n_rounds
         dec_same = acc["samechr"] / args.n_rounds
+        # NOTE (09/12/2026): per-patient weighted score; null check = round 0 against rounds 1..N-1 (genome version)
+        ws_rest, _, _ = weighted_score(pseudo_diff, pp_diff["genome"], args.n_rounds - 1, L.n)
+        pp_diff["genome"] += pseudo_diff                            # all N rounds for the real-data score
+        ws_genome, n_hit, neff_genome = weighted_score(real_diff, pp_diff["genome"], args.n_rounds, L.n)
+        ws_same, _, neff_same = weighted_score(real_diff, pp_diff["samechr"], args.n_rounds, L.n)
+        del pp_diff, pseudo_diff, real_diff
+        if not np.allclose(n_hit / n_patients, real):
+            sys.exit(f"ERROR: {typ}: patients per bin from the per-patient coverage disagree with the real frequency")
+        print(f"   {typ}: weighted score ({n_act} patients with segments; floor 1/{args.n_rounds}): median genome "
+              f"{np.median(ws_genome):.3f}, same chr {np.median(ws_same):.3f}; NULL CHECK pseudo-real median "
+              f"{np.median(ws_rest):.3f}, sd {ws_rest.std():.3f}; bins with n_eff < 2 among bins hit: "
+              f"{int(np.sum(neff_genome < 2))} of {int(np.sum(n_hit > 0))}", flush=True)
         O = L.bins.assign(real_freq=real, decoy_freq_genome=dec_genome, decoy_freq_samechr=dec_same,
-                          pseudo_real_freq=pseudo, decoy_freq_genome_rest=dec_genome_rest)
+                          pseudo_real_freq=pseudo, decoy_freq_genome_rest=dec_genome_rest,
+                          n_patients_hit=n_hit, wscore_genome=ws_genome, wscore_samechr=ws_same,
+                          n_eff_genome=neff_genome, n_eff_samechr=neff_same, pseudo_wscore=ws_rest)
         O.to_csv(f"{out}/{typ}_decoy_frequency.tsv.gz", sep="\t", index=False, float_format="%.6g")
         # summaries: total coverage is preserved in expectation only for focal segments placed inside the extent
         for name, col in [("real", "real_freq"), ("decoy genome", "decoy_freq_genome"),
