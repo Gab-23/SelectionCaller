@@ -50,6 +50,18 @@ NOTE (11/12/2026, Gab, after the first run: no test of core membership, threshol
   fixes: --syn_counts <copy_neutral_syn/syn_counts.tsv> (make_copy_neutral_syn_counts.py; dosage removed): syn count =
     syn_neutral, exposure = wsites_syn x n_neutral / n_cases, rows need n_neutral >= --min_neutral_patients (as
     pilot_pooled_background.py); ridge grid extended to 1e7 (the first run chose the top of the old grid, 1e4).
+NOTE (11/12/2026, Gab: "do step 1 on BRCA"): --step1_from <core_threshold.tsv of a --one_per_group run with the SAME
+  --redundancy_rho / --rep_seed> compares predictor SETS (one representative per group) on the CNA breakpoint layers
+  only (cna_gain, cna_loss): does the core set describe where CNAs break better than random sets of the same size?
+    core_O    representatives of the core groups that are not S on mutations (Gab 11/12: O + unlabelled members,
+              one per group)
+    core_S    representatives of the core groups that are S on mutations
+    all       every representative (all groups)
+    random    --n_random sets of len(core_O) representatives drawn from all groups (seed --seed)
+  Per set and layer: ridge tuned on the held-out deviance (same grid), held-out deviance explained (LOCO) on all CNA
+  bins and on GENE-DESERT bins only (no protein-coding gene overlapping the bin and the closest one >= --desert_dist
+  bp away; the model is fitted on all bins, only the scoring is restricted). Output step1_sets.tsv (one row per set and
+  layer) and step1_summary.tsv (core_O vs the random sets: rank, share of random sets it beats); then exit.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -86,6 +98,9 @@ p.add_argument("--rep_seed", type=int, default=1)
 p.add_argument("--thr", type=float, default=0.01, help="threshold rule: |coef| >= thr in every layer")
 p.add_argument("--syn_counts", default=None, help="copy_neutral_syn/syn_counts.tsv (dosage-free syn, NOTE 11/12/2026)")
 p.add_argument("--min_neutral_patients", type=int, default=20)
+p.add_argument("--step1_from", default=None, help="core_threshold.tsv: run step 1 (set comparison), NOTE 11/12/2026")
+p.add_argument("--n_random", type=int, default=200)
+p.add_argument("--desert_dist", type=float, default=500_000)
 p.add_argument("--n_shifts", type=int, default=100)
 p.add_argument("--seed", type=int, default=1)
 p.add_argument("--workers", type=int, default=30)
@@ -341,6 +356,98 @@ def heldout_dev(X, layer, ridge):
         sys.exit(f"ERROR: non-finite held-out deviance in layer {layer} ({X.shape[1]} columns): check NA / exposures")
     return total
 
+
+# ======================================== step 1: predictor sets on CNA breakpoints (NOTE 11/12/2026) ================
+def heldout_rowdev(X, layer, ridge):
+    """As heldout_dev, but returns the held-out deviance of every row of the layer (to score subsets of bins)."""
+    bins, y, E = ROWS[layer]
+    off = np.log(E)
+    c = CHR[bins]
+    dev_rows = np.full(len(bins), np.nan)
+    for ch in CHROMS:
+        te = c == ch
+        if not te.any():
+            continue
+        tr = ~te
+        Xtr, Xte = X[bins[tr]], X[bins[te]]
+        if X.shape[1]:
+            m, s = np.nanmean(Xtr, 0), np.nanstd(Xtr, 0); s[s == 0] = 1
+            Xtr, Xte = np.nan_to_num((Xtr - m) / s), np.nan_to_num((Xte - m) / s)
+        b = fit_poisson(np.hstack([np.ones((tr.sum(), 1)), Xtr]), y[tr], off[tr], ridge)
+        mu = np.clip(np.exp(off[te] + np.hstack([np.ones((te.sum(), 1)), Xte]) @ b), 1e-12, None)
+        yt = y[te]
+        dev_rows[te] = 2 * (np.where(yt > 0, yt * np.log(np.where(yt > 0, yt, 1) / mu), 0.0) - (yt - mu))
+    if not np.all(np.isfinite(dev_rows)):
+        sys.exit(f"ERROR: non-finite held-out deviance in layer {layer} ({X.shape[1]} columns)")
+    return dev_rows
+
+
+def step1_job(job):
+    name, feats, layer = job
+    X = D[feats].to_numpy(float)
+    best = None
+    for r in a.ridges:
+        dr = heldout_rowdev(X, layer, r)
+        if best is None or dr.sum() < best[1].sum():
+            best = (r, dr)
+    return name, layer, len(feats), best[0], best[1]
+
+
+if a.step1_from is not None:
+    if not a.one_per_group:
+        sys.exit("ERROR: --step1_from needs --one_per_group (sets are made of group representatives)")
+    TH = pd.read_csv(f"{R0}/{a.step1_from}", sep="\t").fillna("")
+    rep_now = {g: MODEL_FEATS[cols_of[g][0]] for g in GROUPS}
+    if sorted(TH["representative"]) != sorted(rep_now.values()):
+        sys.exit(f"ERROR: representatives in {a.step1_from} differ from this run's: use the same --redundancy_rho and "
+                 f"--rep_seed as the run that wrote it")
+    core = TH[TH["core"].astype(str) == "True"]
+    is_s_group = core["mut_O_members"].eq("") & core["mut_unlabelled_members"].eq("")
+    SETS = {"core_O": core.loc[~is_s_group, "representative"].tolist(),
+            "core_S": core.loc[is_s_group, "representative"].tolist(),
+            "all": list(MODEL_FEATS)}
+    k_core = len(SETS["core_O"])
+    rng_sets = np.random.default_rng(a.seed)
+    for i in range(a.n_random):
+        SETS[f"random_{i + 1}"] = [MODEL_FEATS[j] for j in rng_sets.choice(len(MODEL_FEATS), k_core, replace=False)]
+    log(f"STEP 1: core_O {SETS['core_O']}; core_S {SETS['core_S']}; all {len(SETS['all'])}; {a.n_random} random sets of {k_core}")
+    gpc = D["num.overlapping.genes_protein_coding"].fillna(0).to_numpy()
+    dgc = D["dist.to.closest.gene_protein_coding"].to_numpy()        # already log10(1 + bp), NA -> 2 Mb
+    desert_bin = (gpc == 0) & (dgc >= np.log10(1 + a.desert_dist))
+    CNA = ["cna_gain", "cna_loss"]
+    DESERT = {l: desert_bin[ROWS[l][0]] for l in CNA}
+    for l in CNA:
+        log(f"  {l}: desert bins (no PC gene, closest >= {a.desert_dist:g} bp) {int(DESERT[l].sum())} of {len(DESERT[l])}, "
+            f"breakpoints there {ROWS[l][1][DESERT[l]].sum():.0f} of {ROWS[l][1].sum():.0f}")
+    D0 = {l: heldout_rowdev(D[[]].to_numpy(float), l, 1.0) for l in CNA}     # intercept + exposure only
+    jobs1 = [(name, feats, l) for name, feats in SETS.items() for l in CNA]
+    out1 = []
+    with Pool(a.workers) as pool:
+        for name, l, nf, r, dr in pool.imap_unordered(step1_job, jobs1):
+            out1.append({"set": name, "layer": l, "n_predictors": nf, "ridge": r,
+                         "dev_expl_all": 1 - dr.sum() / D0[l].sum(),
+                         "dev_expl_desert": 1 - dr[DESERT[l]].sum() / D0[l][DESERT[l]].sum(),
+                         "predictors": ",".join(SETS[name])})
+    S1 = pd.DataFrame(out1)
+    S1["kind"] = np.where(S1["set"].str.startswith("random_"), "random", S1["set"])
+    S1.sort_values(["layer", "kind", "set"]).to_csv(f"{out}/step1_sets.tsv", sep="\t", index=False)
+    summ = []
+    for l in CNA:
+        rnd = S1[(S1["layer"] == l) & (S1["kind"] == "random")]
+        for name in ("core_O", "core_S", "all"):
+            row = S1[(S1["layer"] == l) & (S1["set"] == name)].iloc[0]
+            r = {"layer": l, "set": name, "n_predictors": row["n_predictors"]}
+            for sc in ("all", "desert"):
+                v = row[f"dev_expl_{sc}"]
+                r |= {f"dev_expl_{sc}": v, f"random_median_{sc}": rnd[f"dev_expl_{sc}"].median(),
+                      f"random_q95_{sc}": rnd[f"dev_expl_{sc}"].quantile(0.95),
+                      f"share_random_beaten_{sc}": (rnd[f"dev_expl_{sc}"] < v).mean()}
+            summ.append(r)
+    SM = pd.DataFrame(summ)
+    SM.to_csv(f"{out}/step1_summary.tsv", sep="\t", index=False)
+    log("STEP 1 summary:\n" + SM.to_string(index=False))
+    log(f"written {out}/step1_sets.tsv, step1_summary.tsv")
+    sys.exit(0)
 
 # ======================================== reference fits =============================================================
 DEV0 = {l: heldout_dev(X_all[:, :0], l, 1.0) for l in LAYERS}       # intercept + exposure only
