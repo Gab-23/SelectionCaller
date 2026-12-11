@@ -255,14 +255,18 @@ else:
 S = pd.read_csv(f"{R0}/{SEGMENTS[a.cohort]}", sep="\t", header=None,
                 names=["chr", "start", "end", "n_probes", "seg_mean", "sample"])
 S["chr"] = S["chr"].astype(str).str.replace("chr", "", regex=False)
-if (S["end"] <= S["start"]).any():   # NOTE (11/12/2026): length weights need end > start
-    sys.exit(f"ERROR: {int((S['end'] <= S['start']).sum())} segments with end <= start in {SEGMENTS[a.cohort]}")
 S = S.sort_values(["sample", "chr", "start"]).reset_index(drop=True)
 n_patients = S["sample"].nunique()
 grp = S.groupby(["sample", "chr"])
 S["first_of_chr"] = grp.cumcount() == 0
 S["last_of_chr"] = grp.cumcount(ascending=False) == 0
 altered = (S["n_probes"] > a.min_probes) & (S["seg_mean"].abs() > a.min_abs_seg_mean)
+# NOTE (11/12/2026): length weights need end > start. Checked on ALTERED segments only: BRCA_female.bed has 12
+# zero-length segments (start == end, 1-2 probes) that never pass the probe filter and are harmless.
+n_bad = int((altered & (S["end"] <= S["start"])).sum())
+if n_bad:
+    sys.exit(f"ERROR: {n_bad} altered segments with end <= start in {SEGMENTS[a.cohort]}")
+log(f"segments with end <= start: {int((S['end'] <= S['start']).sum())}, none altered (ignored by the filters)")
 # scale of each segment, in bp
 CEN = pd.read_csv(f"{R0}/resources/reference_data/centromeres/hg38.bed", sep="\t", header=None,
                   names=["chr", "start", "end"], usecols=[0, 1, 2])
