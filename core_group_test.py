@@ -62,6 +62,18 @@ NOTE (11/12/2026, Gab: "do step 1 on BRCA"): --step1_from <core_threshold.tsv of
   bins and on GENE-DESERT bins only (no protein-coding gene overlapping the bin and the closest one >= --desert_dist
   bp away; the model is fitted on all bins, only the scoring is restricted). Output step1_sets.tsv (one row per set and
   layer) and step1_summary.tsv (core_O vs the random sets: rank, share of random sets it beats); then exit.
+NOTE (11/12/2026, Gab: "first define a core, then the modules, use that to generate a null"): --forward_from
+  <core_threshold.tsv of a --one_per_group run with the SAME --redundancy_rho / --rep_seed / --whole_frac> = FORWARD
+  MODULE SELECTION per CNA layer (cna_gain, cna_loss separately), on group representatives:
+    start   the full core (every core group, no O/S filter)
+    round   ridge retuned on the current set (grid --ridges); every remaining group's representative added in turn ->
+            held-out deviance explained gain (LOCO); the best candidate is KEPT only if its gain beats the 95th
+            percentile of --forward_shifts null gains; --forward_null max (default): per shift, the best gain over
+            ALL remaining candidates shifted by it (max of shadows: the winner is the best of many); matched: the
+            winner's own shifts only (kept 2 pure-noise predictors in the toy, 11/12); else stop (also at
+            --forward_max_rounds)
+    output  forward_<layer>.tsv (one row per round: candidate, gain, shifted q95, kept, dev explained, ridge, the
+            runner-up) and forward_final_sets.tsv (final predictors per layer, core or module); log_forward.txt
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -104,6 +116,12 @@ p.add_argument("--step1_core", choices=["O", "all"], default="O",
                help="step 1 reference set: core_O (not S on mutations) or core_all (every core group, no O/S filter; "
                     "NOTE 11/12/2026, Gab: drop the O/S definition); random sets have its size")
 p.add_argument("--desert_dist", type=float, default=500_000)
+p.add_argument("--forward_from", default=None, help="core_threshold.tsv: forward module selection (NOTE 11/12/2026)")
+p.add_argument("--forward_shifts", type=int, default=20)
+p.add_argument("--forward_max_rounds", type=int, default=30)
+p.add_argument("--forward_null", choices=["matched", "max"], default="max",
+               help="matched: the winner vs its own shifts; max: the winner vs the best SHIFTED candidate of every shift "
+                    "(accounts for picking the best of many; NOTE 11/12/2026, matched kept noise in the toy)")
 p.add_argument("--n_shifts", type=int, default=100)
 p.add_argument("--seed", type=int, default=1)
 p.add_argument("--workers", type=int, default=30)
@@ -114,7 +132,8 @@ out = a.out_dir or f"{R0}/analyses/v4/{a.cohort}/{a.bin_size}bp/core_group_test"
 os.makedirs(out, exist_ok=True)
 t0 = time.time()
 # NOTE (11/12/2026): step 1 writes its own log (it overwrote the log of the threshold run in the same folder)
-log_file = open(f"{out}/log.txt" if a.step1_from is None else f"{out}/log_step1_core_{a.step1_core}.txt", "w")
+log_file = open(f"{out}/log_forward.txt" if a.forward_from is not None else
+                f"{out}/log.txt" if a.step1_from is None else f"{out}/log_step1_core_{a.step1_core}.txt", "w")
 
 
 def log(msg):
@@ -455,6 +474,80 @@ if a.step1_from is not None:
     SM.to_csv(f"{out}/step1{tag}_summary.tsv", sep="\t", index=False)
     log("STEP 1 summary:\n" + SM.to_string(index=False))
     log(f"written {out}/step1{tag}_sets.tsv, step1{tag}_summary.tsv")
+    sys.exit(0)
+
+# ======================================== forward module selection (NOTE 11/12/2026) ================================
+def forward_eval(job):
+    """Held-out deviance of the current set plus one candidate (optionally circularly shifted)."""
+    feats, cand, layer, ridge, shift = job
+    X = D[feats + [cand]].to_numpy(float)
+    if shift:
+        X[:, -1] = np.roll(X[:, -1], shift)
+    return cand, shift, heldout_dev(X, layer, ridge)
+
+
+if a.forward_from is not None:
+    if not a.one_per_group:
+        sys.exit("ERROR: --forward_from needs --one_per_group (the model uses group representatives)")
+    TH = pd.read_csv(f"{R0}/{a.forward_from}", sep="\t").fillna("")
+    rep_now = {g: MODEL_FEATS[cols_of[g][0]] for g in GROUPS}
+    if sorted(TH["representative"]) != sorted(rep_now.values()):
+        sys.exit(f"ERROR: representatives in {a.forward_from} differ from this run's: use the same --redundancy_rho, "
+                 f"--rep_seed (and data filters) as the run that wrote it")
+    CORE = TH.loc[TH["core"].astype(str) == "True", "representative"].tolist()
+    log(f"FORWARD: core ({len(CORE)}) {CORE}; candidates {len(MODEL_FEATS) - len(CORE)} representatives; "
+        f"{a.forward_shifts} shifts per round, max {a.forward_max_rounds} rounds")
+    rng_f = np.random.default_rng(a.seed)
+    n = len(D)
+    final_rows = []
+    with Pool(a.workers) as pool:
+        for l in ["cna_gain", "cna_loss"]:
+            dev0 = heldout_dev(D[[]].to_numpy(float), l, 1.0)
+            cur = list(CORE)
+            for f in CORE:
+                final_rows.append({"layer": l, "predictor": f, "role": "core", "round": 0})
+            rows_f = []
+            for rnd in range(1, a.forward_max_rounds + 1):
+                # ridge retuned on the current set
+                tune = pool.map(forward_eval, [(cur[:-1], cur[-1], l, r, 0) for r in a.ridges])
+                devs = {r: t[2] for r, t in zip(a.ridges, tune)}
+                ridge = min(devs, key=devs.get)
+                dev_cur = devs[ridge]
+                cands = [f for f in MODEL_FEATS if f not in cur]
+                if not cands:
+                    break
+                res = pool.map(forward_eval, [(cur, c, l, ridge, 0) for c in cands])
+                gains = sorted(((1 - d / dev0) - (1 - dev_cur / dev0), c) for c, _, d in res)[::-1]
+                best_gain, best = gains[0]
+                shifts = [int(rng_f.integers(int(0.1 * n), int(0.9 * n))) for _ in range(a.forward_shifts)]
+                if a.forward_null == "matched":
+                    null = pool.map(forward_eval, [(cur, best, l, ridge, sh) for sh in shifts])
+                    null_gain = np.array([(1 - d / dev0) - (1 - dev_cur / dev0) for _, _, d in null])
+                else:   # per shift, the largest gain over ALL shifted candidates (same shift for every candidate)
+                    null = pool.map(forward_eval, [(cur, c, l, ridge, sh) for sh in shifts for c in cands])
+                    best_per_shift = {}
+                    for c, sh, d in null:
+                        gn = (1 - d / dev0) - (1 - dev_cur / dev0)
+                        best_per_shift[sh] = max(best_per_shift.get(sh, -np.inf), gn)
+                    null_gain = np.array(list(best_per_shift.values()))
+                q95 = float(np.quantile(null_gain, 0.95))
+                kept = best_gain > q95
+                rows_f.append({"layer": l, "round": rnd, "candidate": best, "gain": best_gain, "shift_q95": q95,
+                               "shift_max": null_gain.max(), "kept": kept, "dev_expl_before": 1 - dev_cur / dev0,
+                               "ridge": ridge, "runner_up": gains[1][1] if len(gains) > 1 else "",
+                               "runner_up_gain": gains[1][0] if len(gains) > 1 else np.nan})
+                log(f"  {l} round {rnd}: set {len(cur)}, dev expl {1 - dev_cur / dev0:.4f} (ridge {ridge:g}); best "
+                    f"{best} gain {best_gain:+.5f} vs shifted q95 {q95:+.5f} -> {'KEPT' if kept else 'STOP'}")
+                if not kept:
+                    break
+                cur.append(best)
+                final_rows.append({"layer": l, "predictor": best, "role": "module", "round": rnd})
+            pd.DataFrame(rows_f).to_csv(f"{out}/forward_{l}.tsv", sep="\t", index=False)
+            log(f"  {l}: final {len(cur)} predictors ({len(cur) - len(CORE)} modules): {cur[len(CORE):]}")
+    FS = pd.DataFrame(final_rows)
+    FS["members"] = FS["predictor"].map({MODEL_FEATS[cols_of[g][0]]: ",".join(MEMBERS[g]) for g in GROUPS})
+    FS.to_csv(f"{out}/forward_final_sets.tsv", sep="\t", index=False)
+    log(f"written {out}/forward_cna_gain.tsv, forward_cna_loss.tsv, forward_final_sets.tsv")
     sys.exit(0)
 
 # ======================================== reference fits =============================================================
