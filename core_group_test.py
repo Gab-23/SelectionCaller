@@ -93,6 +93,11 @@ NOTE (11/12/2026, Gab: "now do step 2 on BRCA") --step2_null F1 F2 ...: GENERATI
     events covering it vs expected; score log2((obs + 1) / (exp + 1)); AP / base rate for CGC v103 genes with code A
     (gains) / D (losses), tier 1 and tier 1+2, split by IntOGen driver of the cohort; calibration: median score of
     non-CGC genes, Spearman obs vs exp over bins. Outputs step2_genes.tsv.gz, step2_summary.tsv, step2_bins.tsv.gz.
+NOTE (11/12/2026, Gab: "use the IntOGen list and refit the breakpoint model") --drop_driver_segments: focal altered
+  segments overlapping (GENCODE PC v45 coordinates) an IntOGen driver of the cohort are removed BEFORE their
+  breakpoints are counted (whole selected events out, not only the bins near the driver); the driver +- window bin
+  exclusion is kept as before. Events placed by step 2 are NOT changed by this flag. Step 2 now also logs the held-out
+  deviance explained of each propensity model.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -139,6 +144,8 @@ p.add_argument("--forward_from", default=None, help="core_threshold.tsv: forward
 p.add_argument("--forward_shifts", type=int, default=20)
 p.add_argument("--forward_max_rounds", type=int, default=30)
 p.add_argument("--null_drop_from", default=None, help="forward_final_sets.tsv (NOTE 11/12/2026)")
+p.add_argument("--drop_driver_segments", action="store_true",
+               help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
 p.add_argument("--null_drop", nargs="*", default=[], help="predictors to drop one at a time from the null")
 p.add_argument("--forward_null", choices=["matched", "max"], default="max",
@@ -271,9 +278,36 @@ S["scale"] = scale
 log(f"segments: {len(S)} in {n_patients} patients; altered {int(altered.sum())}; altered by scale "
     f"{S.loc[altered, 'scale'].value_counts().to_dict()} -> breakpoints of focal segments only")
 use = altered & (S["scale"] == "focal")
+use_bp = use.copy()
+if a.drop_driver_segments:
+    # NOTE (11/12/2026): whole focal segments touching an IntOGen driver are removed from the breakpoint counts
+    I0 = pd.read_csv(f"{R0}/resources/IntOGen/IntOGen-Drivers-20240920/Compendium_Cancer_Genes.tsv", sep="\t",
+                     usecols=["SYMBOL", "CANCER_TYPE"])
+    drv0 = set(I0.loc[I0["CANCER_TYPE"] == a.cohort, "SYMBOL"])
+    G0 = pd.read_csv(f"{R0}/resources/reference_data/gencode/PC/v45_gene.sorted.bed", sep="\t", header=None,
+                     usecols=[0, 1, 2, 4], names=["chr", "start", "end", "gene"])
+    G0["chr"] = G0["chr"].astype(str).str.replace("chr", "", regex=False)
+    G0 = G0[G0["gene"].isin(drv0)]
+    if G0.empty:
+        sys.exit(f"ERROR: --drop_driver_segments: no IntOGen {a.cohort} driver with GENCODE PC coordinates")
+    touch = np.zeros(len(S), bool)
+    for c, rows_c in S[use].groupby("chr").groups.items():
+        g = G0[G0["chr"] == c]
+        if g.empty:
+            continue
+        gs, ge = np.sort(g["start"].to_numpy()), np.sort(g["end"].to_numpy())
+        # genes overlapping [start, end) = #(gene start < end) - #(gene end <= start)
+        n_ov = (np.searchsorted(gs, S.loc[rows_c, "end"].to_numpy(), "left")
+                - np.searchsorted(ge, S.loc[rows_c, "start"].to_numpy(), "right"))
+        touch[S.index.get_indexer(rows_c)] = n_ov > 0
+    use_bp = use & ~touch
+    for t_name, t_mask in (("gain", S["seg_mean"] > 0), ("loss", S["seg_mean"] < 0)):
+        log(f"  --drop_driver_segments: {t_name} focal segments {int((use & t_mask).sum())}, touching one of "
+            f"{G0['gene'].nunique()} IntOGen {a.cohort} drivers {int((use & t_mask & touch).sum())} -> removed; "
+            f"kept {int((use_bp & t_mask).sum())}")
 bp_rows = []
 for side, skip_col in (("start", "first_of_chr"), ("end", "last_of_chr")):
-    m = use & ~S[skip_col]
+    m = use_bp & ~S[skip_col]
     bp_rows.append(pd.DataFrame({"sample": S.loc[m, "sample"], "chr": S.loc[m, "chr"], "pos": S.loc[m, side],
                                  "layer": np.where(S.loc[m, "seg_mean"] > 0, "cna_gain", "cna_loss")}))
 BP = pd.concat(bp_rows, ignore_index=True)
@@ -508,6 +542,8 @@ def loco_logb(feats, layer):
     if X.shape[1]:
         devs = {r: heldout_dev(X, layer, r) for r in a.ridges}
         ridge = min(devs, key=devs.get)
+        log(f"    {layer}, {len(feats)} predictors: held-out deviance explained "
+            f"{1 - devs[ridge] / heldout_dev(X[:, :0], layer, 1.0):.4f} (ridge {ridge:g})")
     else:
         ridge = 1.0
     off = np.log(E)
