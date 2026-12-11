@@ -74,6 +74,10 @@ NOTE (11/12/2026, Gab: "first define a core, then the modules, use that to gener
             --forward_max_rounds)
     output  forward_<layer>.tsv (one row per round: candidate, gain, shifted q95, kept, dev explained, ridge, the
             runner-up) and forward_final_sets.tsv (final predictors per layer, core or module); log_forward.txt
+NOTE (11/12/2026, Gab: assign contested predictors to the role where they "win more"): --null_drop_from
+  <forward_final_sets.tsv> --null_drop F1 F2 ...: per CNA layer, held-out deviance explained (ridge tuned, LOCO) of the
+  final null set and of the same set without each Fi -> null_drop.tsv (dev_expl_full, dev_expl_without, share = drop /
+  dev_expl_full), log_null_drop.txt; then exit.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -119,6 +123,8 @@ p.add_argument("--desert_dist", type=float, default=500_000)
 p.add_argument("--forward_from", default=None, help="core_threshold.tsv: forward module selection (NOTE 11/12/2026)")
 p.add_argument("--forward_shifts", type=int, default=20)
 p.add_argument("--forward_max_rounds", type=int, default=30)
+p.add_argument("--null_drop_from", default=None, help="forward_final_sets.tsv (NOTE 11/12/2026)")
+p.add_argument("--null_drop", nargs="*", default=[], help="predictors to drop one at a time from the null")
 p.add_argument("--forward_null", choices=["matched", "max"], default="max",
                help="matched: the winner vs its own shifts; max: the winner vs the best SHIFTED candidate of every shift "
                     "(accounts for picking the best of many; NOTE 11/12/2026, matched kept noise in the toy)")
@@ -132,7 +138,8 @@ out = a.out_dir or f"{R0}/analyses/v4/{a.cohort}/{a.bin_size}bp/core_group_test"
 os.makedirs(out, exist_ok=True)
 t0 = time.time()
 # NOTE (11/12/2026): step 1 writes its own log (it overwrote the log of the threshold run in the same folder)
-log_file = open(f"{out}/log_forward.txt" if a.forward_from is not None else
+log_file = open(f"{out}/log_null_drop.txt" if a.null_drop_from is not None else
+                f"{out}/log_forward.txt" if a.forward_from is not None else
                 f"{out}/log.txt" if a.step1_from is None else f"{out}/log_step1_core_{a.step1_core}.txt", "w")
 
 
@@ -474,6 +481,39 @@ if a.step1_from is not None:
     SM.to_csv(f"{out}/step1{tag}_summary.tsv", sep="\t", index=False)
     log("STEP 1 summary:\n" + SM.to_string(index=False))
     log(f"written {out}/step1{tag}_sets.tsv, step1{tag}_summary.tsv")
+    sys.exit(0)
+
+# ======================================== null without one predictor (NOTE 11/12/2026) ==============================
+def drop_job(job):
+    feats, layer, r = job
+    return layer, ",".join(feats), r, heldout_dev(D[feats].to_numpy(float), layer, r)
+
+
+if a.null_drop_from is not None:
+    FS = pd.read_csv(f"{R0}/{a.null_drop_from}", sep="\t")
+    rows_d = []
+    with Pool(a.workers) as pool:
+        for l in ["cna_gain", "cna_loss"]:
+            full = FS.loc[FS["layer"] == l, "predictor"].tolist()
+            missing = [f for f in a.null_drop if f not in full]
+            if missing:
+                sys.exit(f"ERROR: {missing} not in the {l} null set {full}")
+            dev0 = heldout_dev(D[[]].to_numpy(float), l, 1.0)
+            sets = {"full": full} | {f"without_{f}": [x for x in full if x != f] for f in a.null_drop}
+            res = pool.map(drop_job, [(fs, l, r) for fs in sets.values() for r in a.ridges])
+            best = {}
+            for _, key, r, d in res:
+                if key not in best or d < best[key][1]:
+                    best[key] = (r, d)
+            de_full = 1 - best[",".join(full)][1] / dev0
+            for f in a.null_drop:
+                r, d = best[",".join(sets[f"without_{f}"])]
+                rows_d.append({"layer": l, "dropped": f, "dev_expl_full": de_full, "dev_expl_without": 1 - d / dev0,
+                               "drop": de_full - (1 - d / dev0), "share": (de_full - (1 - d / dev0)) / de_full,
+                               "ridge_without": r, "ridge_full": best[",".join(full)][0]})
+                log(f"  {l}: full {de_full:.5f}; without {f} {1 - d / dev0:.5f} -> share {rows_d[-1]['share']:.4f}")
+    pd.DataFrame(rows_d).to_csv(f"{out}/null_drop.tsv", sep="\t", index=False)
+    log(f"written {out}/null_drop.tsv")
     sys.exit(0)
 
 # ======================================== forward module selection (NOTE 11/12/2026) ================================
