@@ -1,0 +1,396 @@
+#!/usr/bin/env python
+"""
+BURNER (11/12/2026, Gab) - CORE TEST at the level of groups of correlated predictors: which groups carry signal in
+EVERY alteration layer (any sign)? Meant to build the core of a CNA placement null (core = signal in all layers;
+intersected afterwards with the mutation O labels).
+
+Layers (as pilot_pooled_background.py, same inputs and exposures; Gab 11/12: synonymous only for mutations, CNA as
+BREAKPOINTS, not frequency):
+  syn       synonymous mutations per bin (mut_n_syn), exposure = context-weighted synonymous sites (wsites_syn),
+            bins with cds_bp >= --min_exonic_bp
+  cna_gain  patients with >= 1 breakpoint of a GAIN segment in the bin, exposure = patients x mean array probes
+  cna_loss  same for LOSS segments
+  Two filters (Gab 11/12):
+  - breakpoints of ARM- and CHROMOSOME-level segments removed (other mechanism, centromeric breakpoints): a segment is
+    chromosome-level if it covers >= --whole_frac of its chromosome (bp, chromosome end = last dataset bin), else
+    arm-level if it covers >= --whole_frac of one arm (p = start of the chromosome - centromere start, q = centromere
+    end - chromosome end). Same rule as cna_decoy_frequency.py, measured in bp instead of backbone bins.
+  - bins within --driver_window bp of an IntOGen driver of the cohort (Compendium_Cancer_Genes.tsv, CANCER_TYPE ==
+    cohort; gene body from GENCODE PC v45) removed from ALL three layers (selection kept out of the core test).
+Groups: features clustered as in pilot_predictor_identity.py (Spearman, distance 1 - |rho|, complete linkage, cut at
+  |rho| >= --redundancy_rho), on the 100 kb matrix after preprocessing.
+Model per layer: ridge Poisson GLM, log mu = log exposure + intercept + x . b, features z-scored on the training
+  chromosomes, leave one chromosome out. Ridge per layer tuned once on the FULL model (grid --ridges, best held-out
+  deviance; optimistic in the same way for every comparison), then fixed.
+Test per group G and layer l:
+  unique gain  = held-out deviance explained of the full model (all groups) - same without G
+  null         = the same gain with G's columns circularly shifted along the genome-ordered bins (one shift for all
+                 columns of G, the same shifted matrix for the three layers), --n_shifts shifts, shift uniform in
+                 [10%, 90%] of the bins
+  p_l          = (1 + #null gains >= observed) / (n_shifts + 1)
+  p_core       = max over layers of p_l (intersection-union test: core = signal in EVERY layer); q_core = BH over groups
+  marginal gain (sensitivity, no null): dev explained of G alone - intercept only
+Mutation labels (07/12 tuned run, 20 kb, analyses/v4/<C>/20000bp/bg_threshold_tuning/mut_{mis,trunc}/tuned_labels.tsv):
+  per group, members O (bg_sig_tuned in mis or trunc) and S (p_sel_bh < 0.2 in mis or trunc), as in the 11/12 step 0.
+
+Outputs (--out_dir, default analyses/v4/<C>/100000bp/core_group_test):
+  groups.tsv            feature, group, members of its group
+  core_test.tsv         per group: members, per layer unique gain, null mean, p, marginal gain, sign; p_core, q_core,
+                        mutation labels of the members
+  coefficients.tsv      full-data fit per layer: coefficient of every feature (z-scored scale)
+  null_gains.tsv.gz     every null gain (group, shift, layer)
+  layer_counts.tsv      per bin: counts, exposures, kept or not (driver window)
+  log.txt
+Usage (cluster, pilot env, project root):
+  python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
+"""
+import os
+for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):   # one thread per worker (pooled fits)
+    os.environ[v] = "1"
+import argparse, sys, time
+from multiprocessing import Pool
+import numpy as np, pandas as pd
+from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.spatial.distance import squareform
+
+DATASETS = {
+    "BRCA": "data/feature_matrix/hg38_binned_100000_0_20_50_500000_MCF10A_MCF10A_15_200_1_6_BRCA_female_50_0.2_f_breast_"
+            "carcinoma_BRCA_Female_0.5_4_v45_BREAST_PrimaryCulture_hg38lift_mnemonics_BRCA_0.2_BRCA_v11",
+    "LUAD": "data/feature_matrix/hg38_binned_100000_0_20_50_500000_T2P_LUNG_15_200_1_6_LUAD_ALL_50_0.2_ALL_lung_"
+            "carcinoma_adenocarcinoma_LUAD_ALL_0.5_4_v45_LUNG_PrimaryTissue_hg38lift_mnemonics_LUAD_0.2_LUAD_v11"}
+SEGMENTS = {"BRCA": "resources/GDC/CNAs/aggregated/BRCA_female.bed", "LUAD": "resources/GDC/CNAs/aggregated/LUAD_ALL.bed"}
+LAYERS = ["syn", "cna_gain", "cna_loss"]
+
+p = argparse.ArgumentParser()
+p.add_argument("--cohort", required=True, choices=["BRCA", "LUAD"])
+p.add_argument("--root", default=".", help="project root (toy tests use another folder)")
+p.add_argument("--bin_size", type=int, default=100_000)
+p.add_argument("--min_probes", type=float, default=50)
+p.add_argument("--min_abs_seg_mean", type=float, default=0.2)
+p.add_argument("--min_exonic_bp", type=float, default=500)
+p.add_argument("--whole_frac", type=float, default=0.9)
+p.add_argument("--driver_window", type=int, default=1_000_000)
+p.add_argument("--redundancy_rho", type=float, default=0.5)
+p.add_argument("--ridges", type=float, nargs="+", default=[1, 10, 100, 1000, 10000])
+p.add_argument("--n_shifts", type=int, default=100)
+p.add_argument("--seed", type=int, default=1)
+p.add_argument("--workers", type=int, default=30)
+p.add_argument("--out_dir", default=None)
+a = p.parse_args()
+R0 = a.root
+out = a.out_dir or f"{R0}/analyses/v4/{a.cohort}/{a.bin_size}bp/core_group_test"
+os.makedirs(out, exist_ok=True)
+t0 = time.time()
+log_file = open(f"{out}/log.txt", "w")
+
+
+def log(msg):
+    line = f"[{time.time() - t0:.0f}s] {msg}"
+    print(line, flush=True)
+    log_file.write(line + "\n"); log_file.flush()
+
+
+log(f"settings: {vars(a)}")
+
+# ======================================== features (same rules as pilot_pooled_background.py) =======================
+D = pd.read_csv(f"{R0}/{DATASETS[a.cohort]}", sep="\t")
+W = pd.read_csv(f"{R0}/analyses/v4/{a.cohort}/{a.bin_size}bp/context_weighted_sites_pooled/bin_weighted_sites.tsv",
+                sep="\t", dtype={"binID": str})
+if "wsites_syn" not in W.columns:
+    sys.exit("ERROR: bin_weighted_sites.tsv has no wsites_syn column")
+D = D.merge(W[["binID", "wsites_syn"]], on="binID", how="left")
+D["chr"] = D["binID"].str.split("_").str[0]
+D["idx"] = D["binID"].str.split("_").str[1].astype(int)
+# genome order (needed by the circular shift): 1..22, X, Y, then by bin index
+chr_rank = {str(i): i for i in range(1, 23)} | {"X": 23, "Y": 24}
+unknown = sorted(set(D["chr"]) - set(chr_rank))
+if unknown:
+    sys.exit(f"ERROR: unexpected chromosomes in the dataset: {unknown}")
+D = D.assign(_r=D["chr"].map(chr_rank)).sort_values(["_r", "idx"]).drop(columns="_r").reset_index(drop=True)
+ALT = [c for c in D.columns if c in ("ampl.frequency", "del.frequency", "logFC", "FDR")
+       or c.startswith(("length_coding", "length_noncoding", "mut_n_"))]
+VALIDATION_ONLY = [c for c in ("dist.to.closest.OG", "dist.to.closest.TSG") if c in D.columns]
+EXPOSURE = [c for c in D.columns if c.startswith(("sites_", "wsites_"))]
+FEATS = [c for c in D.columns if c not in ALT + VALIDATION_ONLY + EXPOSURE + ["cds_bp", "binID", "chr", "idx"]]
+gene_level = [c for c in FEATS
+              if c in ("ess_score", "haploinsufficiency_score", "complex_density", "n_complex_partners_trans",
+                       "n_PPIs_trans", "n_ohnolog_bin", "n_paralogs_bin")
+              or c.startswith(("GTEx_", "mean_n_ohnologs", "total_n_ohnologs", "mean_n_paralogs", "total_n_paralogs"))]
+for c in gene_level:
+    D[c] = D[c].fillna(0)
+for c in [c for c in FEATS if c.startswith("dist")]:
+    D[c] = D[c].fillna(2e6)
+too_many_na = [c for c in FEATS if D[c].isna().mean() >= 0.5]
+constant = [c for c in FEATS if c not in too_many_na and D[c].nunique() <= 1]
+FEATS = [c for c in FEATS if c not in too_many_na + constant]
+log(f"{len(D)} bins, {len(FEATS)} features; dropped {len(too_many_na)} with >= 50% NA {too_many_na}, "
+    f"{len(constant)} constant {constant}")
+eig = [c for c in FEATS if c.startswith("eigen_")]
+if eig and "GC_content" in FEATS:
+    for ch, rows in D.groupby("chr").groups.items():
+        for c in eig:
+            r = D.loc[rows, c].corr(D.loc[rows, "GC_content"], method="spearman")
+            if pd.notna(r) and r < 0:
+                D.loc[rows, c] = -D.loc[rows, c]
+for c in [c for c in FEATS if c.startswith("dist")]:
+    D[c] = np.log10(1 + D[c])
+
+# ======================================== groups of correlated features ==============================================
+rho = D[FEATS].corr(method="spearman").abs().fillna(0)
+dist = 1 - rho.to_numpy()
+np.fill_diagonal(dist, 0)
+tree = linkage(squareform(dist, checks=False), method="complete")
+gid = fcluster(tree, t=1 - a.redundancy_rho, criterion="distance")
+G = pd.DataFrame({"feature": FEATS, "group": gid})
+G["members"] = G["group"].map(G.groupby("group")["feature"].apply(lambda s: ",".join(s)))
+G.to_csv(f"{out}/groups.tsv", sep="\t", index=False)
+GROUPS = sorted(G["group"].unique())
+cols_of = {g: np.where(G["group"].to_numpy() == g)[0] for g in GROUPS}
+log(f"groups (complete linkage, |rho| >= {a.redundancy_rho}): {len(GROUPS)} from {len(FEATS)} features; "
+    f"largest {G['group'].value_counts().max()}")
+
+# ======================================== CNA breakpoints (arm / chromosome-level segments removed) ==================
+S = pd.read_csv(f"{R0}/{SEGMENTS[a.cohort]}", sep="\t", header=None,
+                names=["chr", "start", "end", "n_probes", "seg_mean", "sample"])
+S["chr"] = S["chr"].astype(str).str.replace("chr", "", regex=False)
+S = S.sort_values(["sample", "chr", "start"]).reset_index(drop=True)
+n_patients = S["sample"].nunique()
+grp = S.groupby(["sample", "chr"])
+S["first_of_chr"] = grp.cumcount() == 0
+S["last_of_chr"] = grp.cumcount(ascending=False) == 0
+altered = (S["n_probes"] > a.min_probes) & (S["seg_mean"].abs() > a.min_abs_seg_mean)
+# scale of each segment, in bp
+CEN = pd.read_csv(f"{R0}/resources/reference_data/centromeres/hg38.bed", sep="\t", header=None,
+                  names=["chr", "start", "end"], usecols=[0, 1, 2])
+CEN["chr"] = CEN["chr"].astype(str).str.replace("chr", "", regex=False)
+CEN = CEN.groupby("chr").agg(cs=("start", "min"), ce=("end", "max"))
+chrom_end = D.groupby("chr")["idx"].max() * a.bin_size
+seg_chr = S["chr"].to_numpy()
+missing_cen = sorted((set(seg_chr[altered.to_numpy()]) & set(chrom_end.index)) - set(CEN.index))
+if missing_cen:
+    sys.exit(f"ERROR: chromosomes without a centromere in hg38.bed: {missing_cen}")
+cs = S["chr"].map(CEN["cs"]).to_numpy(float)
+ce = S["chr"].map(CEN["ce"]).to_numpy(float)
+cend = S["chr"].map(chrom_end).to_numpy(float)
+st, en = S["start"].to_numpy(float), S["end"].to_numpy(float)
+cover_chr = (np.minimum(en, cend) - np.maximum(st, 0)) / cend
+cover_p = np.clip(np.minimum(en, cs) - st, 0, None) / cs
+cover_q = np.clip(np.minimum(en, cend) - np.maximum(st, ce), 0, None) / np.clip(cend - ce, 1, None)
+scale = np.where(cover_chr >= a.whole_frac, "chromosome",
+                 np.where((cover_p >= a.whole_frac) | (cover_q >= a.whole_frac), "arm", "focal"))
+scale = np.where(np.isnan(cend), "outside_dataset", scale)
+S["scale"] = scale
+log(f"segments: {len(S)} in {n_patients} patients; altered {int(altered.sum())}; altered by scale "
+    f"{S.loc[altered, 'scale'].value_counts().to_dict()} -> breakpoints of focal segments only")
+use = altered & (S["scale"] == "focal")
+bp_rows = []
+for side, skip_col in (("start", "first_of_chr"), ("end", "last_of_chr")):
+    m = use & ~S[skip_col]
+    bp_rows.append(pd.DataFrame({"sample": S.loc[m, "sample"], "chr": S.loc[m, "chr"], "pos": S.loc[m, side],
+                                 "layer": np.where(S.loc[m, "seg_mean"] > 0, "cna_gain", "cna_loss")}))
+BP = pd.concat(bp_rows, ignore_index=True)
+BP["binID"] = BP["chr"] + "_" + (BP["pos"] // a.bin_size + 1).astype(int).astype(str)
+n_before = len(BP)
+BP = BP.drop_duplicates(["sample", "layer", "binID"])
+log(f"breakpoints of focal segments: {n_before}; {len(BP)} after one per patient x layer x bin")
+cna_counts = BP.groupby(["binID", "layer"]).size().unstack(fill_value=0).reindex(columns=["cna_gain", "cna_loss"],
+                                                                                   fill_value=0)
+# probe density: each segment's probes spread uniformly along it, summed per bin, averaged over patients (all segments)
+seg_first = (S["start"] // a.bin_size).astype(int).to_numpy()
+seg_last = ((S["end"] - 1) // a.bin_size).astype(int).to_numpy()
+rep = np.repeat(np.arange(len(S)), seg_last - seg_first + 1)
+k = np.concatenate([np.arange(f, l + 1) for f, l in zip(seg_first, seg_last)])
+ov = np.clip(np.minimum(S["end"].to_numpy()[rep], (k + 1) * a.bin_size)
+             - np.maximum(S["start"].to_numpy()[rep], k * a.bin_size), 0, None)
+probes = S["n_probes"].to_numpy()[rep] * ov / (S["end"] - S["start"]).clip(lower=1).to_numpy()[rep]
+probe_density = pd.Series(probes).groupby(S["chr"].to_numpy()[rep] + "_" + (k + 1).astype(str)).sum() / n_patients
+D["cna_gain"] = D["binID"].map(cna_counts["cna_gain"]).fillna(0)
+D["cna_loss"] = D["binID"].map(cna_counts["cna_loss"]).fillna(0)
+D["probe_density"] = D["binID"].map(probe_density).fillna(0)
+
+# ======================================== driver windows ============================================================
+I = pd.read_csv(f"{R0}/resources/IntOGen/IntOGen-Drivers-20240920/Compendium_Cancer_Genes.tsv", sep="\t",
+                usecols=["SYMBOL", "CANCER_TYPE"])
+drivers = set(I.loc[I["CANCER_TYPE"] == a.cohort, "SYMBOL"])
+if not drivers:
+    sys.exit(f"ERROR: no IntOGen driver with CANCER_TYPE == {a.cohort}")
+GB = pd.read_csv(f"{R0}/resources/reference_data/gencode/PC/v45_gene.sorted.bed", sep="\t", header=None,
+                 usecols=[0, 1, 2, 4], names=["chr", "start", "end", "gene"])
+GB = GB[GB["gene"].isin(drivers)].copy()
+GB["chr"] = GB["chr"].astype(str).str.replace("chr", "", regex=False)
+no_coord = sorted(drivers - set(GB["gene"]))
+log(f"IntOGen drivers of {a.cohort}: {len(drivers)}; with GENCODE PC coordinates {GB['gene'].nunique()}; "
+    f"without (not excluded): {no_coord}")
+bin_start = (D["idx"].to_numpy() - 1) * a.bin_size
+bin_end = D["idx"].to_numpy() * a.bin_size
+near = np.zeros(len(D), bool)
+for _, g in GB.iterrows():
+    near |= ((D["chr"].to_numpy() == g["chr"]) & (bin_end > g["start"] - a.driver_window)
+             & (bin_start < g["end"] + a.driver_window))
+D["driver_window"] = near
+log(f"bins within {a.driver_window} bp of a driver: {int(near.sum())} of {len(D)} -> removed from every layer")
+
+# ======================================== rows per layer =============================================================
+syn_ok = (D["cds_bp"] >= a.min_exonic_bp) & (D["wsites_syn"] > 0) & D["mut_n_syn"].notna() & ~D["driver_window"]
+cna_ok = (D["probe_density"] > 0) & ~D["driver_window"]
+ROWS = {"syn": (np.where(syn_ok)[0], D.loc[syn_ok, "mut_n_syn"].to_numpy(float), D.loc[syn_ok, "wsites_syn"].to_numpy())}
+for l in ("cna_gain", "cna_loss"):
+    ROWS[l] = (np.where(cna_ok)[0], D.loc[cna_ok, l].to_numpy(float), n_patients * D.loc[cna_ok, "probe_density"].to_numpy())
+for l in LAYERS:
+    log(f"  {l}: {len(ROWS[l][0])} bins, {ROWS[l][1].sum():.0f} events")
+D[["binID", "mut_n_syn", "wsites_syn", "cna_gain", "cna_loss", "probe_density", "driver_window"]].to_csv(
+    f"{out}/layer_counts.tsv", sep="\t", index=False)
+X_all = D[FEATS].to_numpy(float)
+CHR = D["chr"].to_numpy()
+CHROMS = list(dict.fromkeys(CHR))
+
+
+# ======================================== ridge Poisson GLM ==========================================================
+def fit_poisson(Z, y, offset, ridge, max_iter=100, tol=1e-8):
+    """Maximise sum (y eta - exp(eta)) - 0.5 ridge ||b[1:]||^2, eta = offset + Z b, Z[:, 0] = intercept (free)."""
+    pen = np.full(Z.shape[1], ridge); pen[0] = 0
+    b = np.zeros(Z.shape[1]); b[0] = np.log(max(y.sum(), 1e-12) / np.exp(offset).sum())
+    eta = offset + Z @ b
+    obj = np.sum(y * eta - np.exp(eta)) - 0.5 * np.sum(pen * b ** 2)
+    for _ in range(max_iter):
+        mu = np.exp(eta)
+        step = np.linalg.solve((Z * mu[:, None]).T @ Z + np.diag(pen), Z.T @ (y - mu) - pen * b)
+        t = 1.0
+        while True:
+            b_new = b + t * step
+            eta_new = offset + Z @ b_new
+            obj_new = np.sum(y * eta_new - np.exp(eta_new)) - 0.5 * np.sum(pen * b_new ** 2)
+            if obj_new >= obj - 1e-10 or t < 1e-6:
+                break
+            t /= 2
+        done = abs(obj_new - obj) < tol * (abs(obj) + 1)
+        b, eta, obj = b_new, eta_new, obj_new
+        if done:
+            break
+    return b
+
+
+def deviance(y, mu):
+    mu = np.clip(mu, 1e-12, None)
+    return 2 * np.sum(np.where(y > 0, y * np.log(np.where(y > 0, y, 1) / mu), 0.0) - (y - mu))
+
+
+def heldout_dev(X, layer, ridge):
+    """Held-out deviance (summed over left-out chromosomes) of the GLM on columns X (n_bins x p; p = 0: intercept only)."""
+    bins, y, E = ROWS[layer]
+    off = np.log(E)
+    c = CHR[bins]
+    total = 0.0
+    for ch in CHROMS:
+        te = c == ch
+        if not te.any():
+            continue
+        tr = ~te
+        Xtr, Xte = X[bins[tr]], X[bins[te]]
+        if X.shape[1]:
+            m, s = Xtr.mean(0), Xtr.std(0); s[s == 0] = 1
+            Xtr, Xte = (Xtr - m) / s, (Xte - m) / s
+        Ztr = np.hstack([np.ones((tr.sum(), 1)), Xtr]); Zte = np.hstack([np.ones((te.sum(), 1)), Xte])
+        b = fit_poisson(Ztr, y[tr], off[tr], ridge)
+        total += deviance(y[te], np.exp(off[te] + Zte @ b))
+    return total
+
+
+# ======================================== reference fits =============================================================
+DEV0 = {l: heldout_dev(X_all[:, :0], l, 1.0) for l in LAYERS}       # intercept + exposure only
+RIDGE = {}
+for l in LAYERS:
+    devs = {r: heldout_dev(X_all, l, r) for r in a.ridges}
+    RIDGE[l] = min(devs, key=devs.get)
+    log(f"  {l}: full-model dev explained per ridge " + ", ".join(f"{r:g}: {1 - d / DEV0[l]:.4f}" for r, d in devs.items())
+        + f" -> ridge {RIDGE[l]:g}")
+DEV_FULL = {l: heldout_dev(X_all, l, RIDGE[l]) for l in LAYERS}
+
+
+def de(dev, l):
+    return 1 - dev / DEV0[l]
+
+
+def reduced_and_marginal(g):
+    keep = np.setdiff1d(np.arange(len(FEATS)), cols_of[g])
+    res = {}
+    for l in LAYERS:
+        res[l] = (heldout_dev(X_all[:, keep], l, RIDGE[l]), heldout_dev(X_all[:, cols_of[g]], l, RIDGE[l]))
+    return g, res
+
+
+def null_job(job):
+    g, k, shift = job
+    X = X_all.copy()
+    X[:, cols_of[g]] = np.roll(X_all[:, cols_of[g]], shift, axis=0)
+    return g, k, {l: heldout_dev(X, l, RIDGE[l]) for l in LAYERS}
+
+
+rng = np.random.default_rng(a.seed)
+n = len(D)
+jobs = [(g, kk, int(rng.integers(int(0.1 * n), int(0.9 * n)))) for g in GROUPS for kk in range(a.n_shifts)]
+with Pool(a.workers) as pool:
+    RED = dict(pool.map(reduced_and_marginal, GROUPS))
+    log(f"reduced and marginal fits done ({len(GROUPS)} groups); {len(jobs)} null jobs")
+    NULL = []
+    for i, (g, kk, res) in enumerate(pool.imap_unordered(null_job, jobs, chunksize=4)):
+        for l in LAYERS:
+            NULL.append((g, kk, l, de(res[l], l) - de(RED[g][l][0], l)))
+        if (i + 1) % max(1, len(jobs) // 20) == 0:
+            log(f"  null jobs {i + 1}/{len(jobs)}")
+NL = pd.DataFrame(NULL, columns=["group", "shift", "layer", "gain_null"])
+NL.to_csv(f"{out}/null_gains.tsv.gz", sep="\t", index=False)
+
+# ======================================== full-data coefficients (signs) ============================================
+coef_rows = []
+for l in LAYERS:
+    bins, y, E = ROWS[l]
+    X = X_all[bins]; m, s = X.mean(0), X.std(0); s[s == 0] = 1
+    b = fit_poisson(np.hstack([np.ones((len(bins), 1)), (X - m) / s]), y, np.log(E), RIDGE[l])
+    coef_rows += [(l, f, b[1 + j]) for j, f in enumerate(FEATS)]
+CO = pd.DataFrame(coef_rows, columns=["layer", "feature", "coef"])
+CO.to_csv(f"{out}/coefficients.tsv", sep="\t", index=False)
+coef = CO.pivot(index="feature", columns="layer", values="coef")
+
+# ======================================== mutation labels ============================================================
+lab = {}
+for kcls in ("mis", "trunc"):
+    f = f"{R0}/analyses/v4/{a.cohort}/20000bp/bg_threshold_tuning/mut_{kcls}/tuned_labels.tsv"
+    lab[kcls] = pd.read_csv(f, sep="\t").set_index("feature")
+is_O = {f: any(f in lab[c].index and bool(lab[c].at[f, "bg_sig_tuned"]) for c in lab) for f in FEATS}
+is_S = {f: any(f in lab[c].index and lab[c].at[f, "p_sel_bh"] < 0.2 for c in lab) for f in FEATS}
+no_label = [f for f in FEATS if not all(f in lab[c].index for c in lab)]
+if no_label:
+    log(f"features without mutation labels (treated as not O, not S): {no_label}")
+
+# ======================================== summary ===================================================================
+rows = []
+for g in GROUPS:
+    members = [FEATS[j] for j in cols_of[g]]
+    r = {"group": g, "members": ",".join(members), "n_members": len(members)}
+    ps = []
+    for l in LAYERS:
+        obs = de(DEV_FULL[l], l) - de(RED[g][l][0], l)
+        nul = NL.loc[(NL["group"] == g) & (NL["layer"] == l), "gain_null"].to_numpy()
+        pv = (1 + np.sum(nul >= obs)) / (len(nul) + 1)
+        ps.append(pv)
+        # sign: of the member with the largest |coef| in this layer
+        cl = coef.loc[members, l]
+        r |= {f"gain_{l}": obs, f"null_mean_{l}": nul.mean(), f"null_q95_{l}": np.quantile(nul, 0.95), f"p_{l}": pv,
+              f"marginal_{l}": de(RED[g][l][1], l), f"sign_{l}": "+" if cl.loc[cl.abs().idxmax()] > 0 else "-"}
+    r["p_core"] = max(ps)
+    r["mut_O_members"] = ",".join(f for f in members if is_O[f] and not is_S[f])
+    r["mut_S_members"] = ",".join(f for f in members if is_S[f])
+    rows.append(r)
+T = pd.DataFrame(rows)
+order = np.argsort(T["p_core"].to_numpy())
+q = T["p_core"].to_numpy()[order] * len(T) / np.arange(1, len(T) + 1)
+q = np.minimum.accumulate(q[::-1])[::-1]
+T.loc[T.index[order], "q_core"] = np.minimum(q, 1)
+T = T.sort_values(["p_core", "group"]).reset_index(drop=True)
+T.to_csv(f"{out}/core_test.tsv", sep="\t", index=False)
+for l in LAYERS:
+    log(f"  {l}: ridge {RIDGE[l]:g}, held-out dev explained full model {de(DEV_FULL[l], l):.4f}")
+log("top groups by p_core:\n" + T.head(15)[["group", "members", "p_syn", "p_cna_gain", "p_cna_loss", "p_core", "q_core",
+                                            "sign_syn", "sign_cna_gain", "sign_cna_loss"]].to_string(index=False))
+log(f"written {out}/")
