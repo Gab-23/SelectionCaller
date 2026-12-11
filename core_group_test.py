@@ -98,6 +98,11 @@ NOTE (11/12/2026, Gab: "use the IntOGen list and refit the breakpoint model") --
   breakpoints are counted (whole selected events out, not only the bins near the driver); the driver +- window bin
   exclusion is kept as before. Events placed by step 2 are NOT changed by this flag. Step 2 now also logs the held-out
   deviance explained of each propensity model.
+NOTE (11/12/2026, Gab: "inverse length" fixed weight - the longer the event, the more likely it is selected)
+  --length_weight inverse: each focal breakpoint is weighted w = min(1, 1 / L_Mb) (L = length of its segment); per
+  patient x layer x bin the LARGEST weight is kept (a short event ending there counts as short), and bin counts are
+  sums of weights (non-integer: the Poisson fit works the same, deviances are not comparable with unweighted runs).
+  Exposure, filters and step-2 events are unchanged. Default 'none' = previous behaviour (weight 1).
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -144,6 +149,8 @@ p.add_argument("--forward_from", default=None, help="core_threshold.tsv: forward
 p.add_argument("--forward_shifts", type=int, default=20)
 p.add_argument("--forward_max_rounds", type=int, default=30)
 p.add_argument("--null_drop_from", default=None, help="forward_final_sets.tsv (NOTE 11/12/2026)")
+p.add_argument("--length_weight", choices=["none", "inverse"], default="none",
+               help="weight of each breakpoint by its segment length (NOTE 11/12/2026)")
 p.add_argument("--drop_driver_segments", action="store_true",
                help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
@@ -248,6 +255,8 @@ else:
 S = pd.read_csv(f"{R0}/{SEGMENTS[a.cohort]}", sep="\t", header=None,
                 names=["chr", "start", "end", "n_probes", "seg_mean", "sample"])
 S["chr"] = S["chr"].astype(str).str.replace("chr", "", regex=False)
+if (S["end"] <= S["start"]).any():   # NOTE (11/12/2026): length weights need end > start
+    sys.exit(f"ERROR: {int((S['end'] <= S['start']).sum())} segments with end <= start in {SEGMENTS[a.cohort]}")
 S = S.sort_values(["sample", "chr", "start"]).reset_index(drop=True)
 n_patients = S["sample"].nunique()
 grp = S.groupby(["sample", "chr"])
@@ -308,15 +317,19 @@ if a.drop_driver_segments:
 bp_rows = []
 for side, skip_col in (("start", "first_of_chr"), ("end", "last_of_chr")):
     m = use_bp & ~S[skip_col]
+    seg_len_mb = (S.loc[m, "end"] - S.loc[m, "start"]) / 1e6
+    w_bp = np.minimum(1.0, 1.0 / seg_len_mb) if a.length_weight == "inverse" else np.ones(int(m.sum()))
     bp_rows.append(pd.DataFrame({"sample": S.loc[m, "sample"], "chr": S.loc[m, "chr"], "pos": S.loc[m, side],
-                                 "layer": np.where(S.loc[m, "seg_mean"] > 0, "cna_gain", "cna_loss")}))
+                                 "layer": np.where(S.loc[m, "seg_mean"] > 0, "cna_gain", "cna_loss"), "w": w_bp}))
 BP = pd.concat(bp_rows, ignore_index=True)
 BP["binID"] = BP["chr"] + "_" + (BP["pos"] // a.bin_size + 1).astype(int).astype(str)
 n_before = len(BP)
-BP = BP.drop_duplicates(["sample", "layer", "binID"])
-log(f"breakpoints of focal segments: {n_before}; {len(BP)} after one per patient x layer x bin")
-cna_counts = BP.groupby(["binID", "layer"]).size().unstack(fill_value=0).reindex(columns=["cna_gain", "cna_loss"],
-                                                                                   fill_value=0)
+# NOTE (11/12/2026): one per patient x layer x bin keeps the largest weight; counts = sums of weights (weight 1 if none)
+BP = BP.sort_values("w", ascending=False).drop_duplicates(["sample", "layer", "binID"])
+log(f"breakpoints of focal segments: {n_before}; {len(BP)} after one per patient x layer x bin; length weight "
+    f"'{a.length_weight}': total weight {BP['w'].sum():.1f} ({BP.groupby('layer')['w'].sum().round(1).to_dict()})")
+cna_counts = BP.groupby(["binID", "layer"])["w"].sum().unstack(fill_value=0).reindex(columns=["cna_gain", "cna_loss"],
+                                                                                       fill_value=0)
 # probe density: each segment's probes spread uniformly along it, summed per bin, averaged over patients (all segments)
 seg_first = (S["start"] // a.bin_size).astype(int).to_numpy()
 seg_last = ((S["end"] - 1) // a.bin_size).astype(int).to_numpy()
@@ -596,6 +609,8 @@ if a.step2_null is not None:
     n_out = int(((ev["g0"] < 0) | (ev["g1"] < 0)).sum())
     ev = ev[(ev["g0"] >= 0) & (ev["g1"] >= 0)]
     ev["L"] = ev["g1"] - ev["g0"] + 1
+    if (ev["L"] <= 0).any():   # NOTE (11/12/2026): fail loudly on segments with end <= start
+        sys.exit(f"ERROR: {int((ev['L'] <= 0).sum())} focal segments with end <= start in {SEGMENTS[a.cohort]}")
     log(f"STEP 2: focal events {len(ev)} ({ev['layer'].value_counts().to_dict()}); {n_out} with an end beyond the "
         f"dataset bins dropped; grid {NG} bins; null predictors {a.step2_null}")
     # observed events covering each grid bin
