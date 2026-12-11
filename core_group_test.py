@@ -241,6 +241,9 @@ for l in LAYERS:
 D[["binID", "mut_n_syn", "wsites_syn", "cna_gain", "cna_loss", "probe_density", "driver_window"]].to_csv(
     f"{out}/layer_counts.tsv", sep="\t", index=False)
 X_all = D[FEATS].to_numpy(float)
+na_share = np.isnan(X_all).mean(0)
+log(f"features with NA (set to the training mean after z-scoring): "
+    + ", ".join(f"{f} {v:.1%}" for f, v in zip(FEATS, na_share) if v > 0))
 CHR = D["chr"].to_numpy()
 CHROMS = list(dict.fromkeys(CHR))
 
@@ -288,19 +291,32 @@ def heldout_dev(X, layer, ridge):
         tr = ~te
         Xtr, Xte = X[bins[tr]], X[bins[te]]
         if X.shape[1]:
-            m, s = Xtr.mean(0), Xtr.std(0); s[s == 0] = 1
-            Xtr, Xte = (Xtr - m) / s, (Xte - m) / s
+            # NOTE (11/12/2026): features keep NA below 50% (Hi-C, Repli-seq...): z-score with nan-aware moments, then
+            # NA -> 0 (= training mean), as zscore() of pilot_pooled_background.py. First run gave NaN deviances.
+            m, s = np.nanmean(Xtr, 0), np.nanstd(Xtr, 0); s[s == 0] = 1
+            Xtr, Xte = np.nan_to_num((Xtr - m) / s), np.nan_to_num((Xte - m) / s)
         Ztr = np.hstack([np.ones((tr.sum(), 1)), Xtr]); Zte = np.hstack([np.ones((te.sum(), 1)), Xte])
         b = fit_poisson(Ztr, y[tr], off[tr], ridge)
         total += deviance(y[te], np.exp(off[te] + Zte @ b))
+    if not np.isfinite(total):
+        sys.exit(f"ERROR: non-finite held-out deviance in layer {layer} ({X.shape[1]} columns): check NA / exposures")
     return total
 
 
 # ======================================== reference fits =============================================================
 DEV0 = {l: heldout_dev(X_all[:, :0], l, 1.0) for l in LAYERS}       # intercept + exposure only
+
+
+def tune_job(job):
+    l, r = job
+    return l, r, heldout_dev(X_all, l, r)
+
+
 RIDGE = {}
+with Pool(min(a.workers, len(LAYERS) * len(a.ridges))) as pool:     # NOTE (11/12/2026): parallel (was serial, ~8 min)
+    TUNE = pool.map(tune_job, [(l, r) for l in LAYERS for r in a.ridges])
 for l in LAYERS:
-    devs = {r: heldout_dev(X_all, l, r) for r in a.ridges}
+    devs = {r: d for ll, r, d in TUNE if ll == l}
     RIDGE[l] = min(devs, key=devs.get)
     log(f"  {l}: full-model dev explained per ridge " + ", ".join(f"{r:g}: {1 - d / DEV0[l]:.4f}" for r, d in devs.items())
         + f" -> ridge {RIDGE[l]:g}")
@@ -345,8 +361,8 @@ NL.to_csv(f"{out}/null_gains.tsv.gz", sep="\t", index=False)
 coef_rows = []
 for l in LAYERS:
     bins, y, E = ROWS[l]
-    X = X_all[bins]; m, s = X.mean(0), X.std(0); s[s == 0] = 1
-    b = fit_poisson(np.hstack([np.ones((len(bins), 1)), (X - m) / s]), y, np.log(E), RIDGE[l])
+    X = X_all[bins]; m, s = np.nanmean(X, 0), np.nanstd(X, 0); s[s == 0] = 1
+    b = fit_poisson(np.hstack([np.ones((len(bins), 1)), np.nan_to_num((X - m) / s)]), y, np.log(E), RIDGE[l])
     coef_rows += [(l, f, b[1 + j]) for j, f in enumerate(FEATS)]
 CO = pd.DataFrame(coef_rows, columns=["layer", "feature", "coef"])
 CO.to_csv(f"{out}/coefficients.tsv", sep="\t", index=False)
