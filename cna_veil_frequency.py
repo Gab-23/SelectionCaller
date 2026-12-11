@@ -13,8 +13,12 @@ For a segment s (one patient, one type) covering bins i0..i1 (>= 1 bp overlap, a
   segments covering no gene: kept as a flat line (1 / number of bins on each bin; counted in the log)
 Weighted frequency of bin b = sum over all segments of their normalised weight on b / patients in the GDC manifest.
 Raw frequency of bin b      = distinct patients with a segment touching b / patients (pipeline definition).
-prior_g: prior_sel_S of three_groups_S.py (built per gene from its S features, leave-one-chromosome-out); ampl <- target
-  "mis", del <- target "trunc". Proxy of the S-box prior (the three-state refit is not written).
+prior_g: --prior_source
+  joint_D       (default) prior_D of joint_cells_S.py: P(selected) from the gene's S features (logistic, ridge), fitted
+                by EM on the latest mutation model (null vs selected, no nuisance group; syn + mis + trunc with a shared
+                gene rate), leave-one-chromosome-out. ONE prior per gene: the same for ampl and del.
+  three_groups  prior_sel_S of three_groups_S.py (null / nuisance / selected; superseded), ampl <- "mis", del <- "trunc".
+  NOTE (11/12/2026): joint_D added and made the default; the first runs used three_groups by mistake (superseded model).
 Prior per bin (for plotting): the largest prior among the genes overlapping the bin (0 = no gene).
 
 Computation: the double sum is reorganised per gene. For a gene g, c_g(b) = sum of 1 / Z_s over the segments s that
@@ -25,11 +29,11 @@ Inputs  (repository root on the cluster; --base changes it, e.g. a toy folder)
   resources/GDC/CNAs/{ampl,del}/<GDC>_50_0.2.bed, resources/GDC/CNAs/<GDC>_manifest,
   resources/backbone/hg38_binned_20000_0.mask.filtered.sorted.bed,
   resources/reference_data/gencode/PC/v45_gene.sorted.bed,
-  analyses/v4/<C>/20000bp/s_score_drivers_Obg/three_groups_sd1_genes.tsv
-Outputs analyses/v4/<C>/20000bp/cna_veil_frequency/
+  analyses/v4/<C>/20000bp/s_score_drivers_Obg/joint_cells_genes.tsv (joint_D) or three_groups_sd1_genes.tsv
+Outputs analyses/v4/<C>/20000bp/cna_veil_frequency_<prior_source>/
   <type>_veil_frequency.tsv.gz  binID, chr, start, end, raw_freq, prior_bin, wfreq_lam<L> for every lambda
   veil_frequency.png            per type: raw frequency and weighted frequency (one row per lambda), prior on top
-Usage   python cna_veil_frequency.py --cohort BRCA [--lambdas 50000,200000,1000000]   (repository root, pilot env)
+Usage   python cna_veil_frequency.py --cohort BRCA [--lambdas 50000,200000,1000000] [--prior_source joint_D]   (repository root, pilot env)
 """
 import argparse, os, sys
 for _v in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"]:
@@ -51,11 +55,23 @@ def chrom_key(c):
 
 
 # ---------------------------------------------------------------- inputs
-def load_universe(base, cohort, typ, chroms):
-    """Genes with a prior for the type's target and a unique protein-coding GENCODE coordinate on the same chromosome."""
-    f_prior = f"{base}/analyses/v4/{cohort}/20000bp/s_score_drivers_Obg/three_groups_sd1_genes.tsv"
-    T = pd.read_csv(f_prior, sep="\t", usecols=["gene", "target", "chr", "prior_sel_S"], dtype={"chr": str})
-    T = T[(T["target"] == TARGET_OF_TYPE[typ]) & T["prior_sel_S"].notna()]
+def load_universe(base, cohort, typ, chroms, prior_source):
+    """Genes with a prior and a unique protein-coding GENCODE coordinate on the same chromosome. The prior is kept in
+    the column prior_sel_S whatever its source (NOTE 11/12/2026: joint_D source added)."""
+    d = f"{base}/analyses/v4/{cohort}/20000bp/s_score_drivers_Obg"
+    if prior_source == "joint_D":
+        T = pd.read_csv(f"{d}/joint_cells_genes.tsv", sep="\t", usecols=["gene", "chr", "prior_D"], dtype={"chr": str})
+        T = T.rename(columns={"prior_D": "prior_sel_S"})
+    else:
+        T = pd.read_csv(f"{d}/three_groups_sd1_genes.tsv", sep="\t", usecols=["gene", "target", "chr", "prior_sel_S"],
+                        dtype={"chr": str})
+        T = T[T["target"] == TARGET_OF_TYPE[typ]]
+    n0 = len(T)
+    T = T[T["prior_sel_S"].notna()]
+    if T["gene"].duplicated().any():
+        sys.exit(f"ERROR: duplicated genes in the {prior_source} prior table of {cohort}")
+    if len(T) < n0:
+        print(f"   {typ}: {n0 - len(T)} genes without a prior removed", flush=True)
     f_genes = f"{base}/resources/reference_data/gencode/PC/v45_gene.sorted.bed"
     G = pd.read_csv(f_genes, sep="\t", header=None, usecols=[0, 1, 2, 4, 5], names=["chr", "start", "end", "gene", "type"])
     G = G[(G["type"] == "protein_coding") & G["chr"].isin(chroms)].copy()
@@ -197,7 +213,7 @@ def prior_per_bin(U, bins, first, n_bins):
 
 
 # ---------------------------------------------------------------- plot
-def plot(results, bins, cohort, lams, out_png):
+def plot(results, bins, cohort, lams, out_png, prior_source):
     order = np.argsort(bins["chr"].map(chrom_key).to_numpy(), kind="stable")
     chr_sorted = bins["chr"].to_numpy()[order]
     x = np.arange(len(order))
@@ -220,7 +236,8 @@ def plot(results, bins, cohort, lams, out_png):
         ax2 = ax.twinx()
         ax2.plot(x, pr, color=BLUE, lw=0.5, zorder=2)
         ax2.set_ylim(0, pr.max() * 1.1)
-        ax2.set_ylabel(f"prior ({TARGET_OF_TYPE[typ]})", fontsize=8, color=BLUE)
+        ax2.set_ylabel("prior (D)" if prior_source == "joint_D" else f"prior ({TARGET_OF_TYPE[typ]})", fontsize=8,
+                       color=BLUE)
         for a in (ax, ax2):
             a.tick_params(labelsize=7, colors=TEXT2); a.spines["top"].set_visible(False)
     axes[-1].set_xticks([(i0 + i1) / 2 for i0, i1, _ in bounds])
@@ -239,10 +256,11 @@ def main():
     ap.add_argument("--cohort", required=True, choices=sorted(GDC))
     ap.add_argument("--lambdas", default="50000,200000,1000000")
     ap.add_argument("--base", default=".")
+    ap.add_argument("--prior_source", default="joint_D", choices=["joint_D", "three_groups"])
     args = ap.parse_args()
     lams = [float(x) for x in args.lambdas.split(",")]
     base, cohort, g = args.base, args.cohort, GDC[args.cohort]
-    out = f"{base}/analyses/v4/{cohort}/20000bp/cna_veil_frequency"
+    out = f"{base}/analyses/v4/{cohort}/20000bp/cna_veil_frequency_{args.prior_source}"
     os.makedirs(out, exist_ok=True)
 
     bins = pd.read_csv(f"{base}/resources/backbone/hg38_binned_20000_0.mask.filtered.sorted.bed", sep="\t",
@@ -250,11 +268,12 @@ def main():
     first, last = bins_layout(bins)
     n_bins = len(bins)
     n_patients = sum(1 for _ in open(f"{base}/resources/GDC/CNAs/{g}_manifest")) - 1
-    print(f"{cohort}: {n_bins} bins, {n_patients} patients (manifest); lambdas {[int(l) for l in lams]}", flush=True)
+    print(f"{cohort}: {n_bins} bins, {n_patients} patients (manifest); lambdas {[int(l) for l in lams]}; prior "
+          f"{args.prior_source}", flush=True)
 
     results = {}
     for typ in ["ampl", "del"]:
-        U = load_universe(base, cohort, typ, set(first))
+        U = load_universe(base, cohort, typ, set(first), args.prior_source)
         seg = pd.read_csv(f"{base}/resources/GDC/CNAs/{typ}/{g}_{FILTERS}.bed", sep="\t", header=None,
                           names=["chr", "start", "end", "num_probes", "segment_mean", "sample"])
         n0 = len(seg)
@@ -278,7 +297,7 @@ def main():
                   f"weighted frequency max {wf.max():.4f}, raw max {R['raw_freq'].max():.4f}", flush=True)
         R.to_csv(f"{out}/{typ}_veil_frequency.tsv.gz", sep="\t", index=False, float_format="%.6g")
         results[typ] = R
-    plot(results, bins, cohort, lams, f"{out}/veil_frequency.png")
+    plot(results, bins, cohort, lams, f"{out}/veil_frequency.png", args.prior_source)
     print(f"written {out}/", flush=True)
 
 
