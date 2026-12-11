@@ -17,6 +17,8 @@ prior_g: --prior_source
   joint_D       (default) prior_D of joint_cells_S.py: P(selected) from the gene's S features (logistic, ridge), fitted
                 by EM on the latest mutation model (null vs selected, no nuisance group; syn + mis + trunc with a shared
                 gene rate), leave-one-chromosome-out. ONE prior per gene: the same for ampl and del.
+  joint_B       prior_B of joint_cells_S.py: as joint_D but WITHOUT synonymous counts in the likelihood (missense +
+                truncating only). NOTE (11/12/2026): added; no neutral reference in the equation (Gab), as for CNAs.
   three_groups  prior_sel_S of three_groups_S.py (null / nuisance / selected; superseded), ampl <- "mis", del <- "trunc".
   NOTE (11/12/2026): joint_D added and made the default; the first runs used three_groups by mistake (superseded model).
 Prior per bin (for plotting): the largest prior among the genes overlapping the bin (0 = no gene).
@@ -59,9 +61,10 @@ def load_universe(base, cohort, typ, chroms, prior_source):
     """Genes with a prior and a unique protein-coding GENCODE coordinate on the same chromosome. The prior is kept in
     the column prior_sel_S whatever its source (NOTE 11/12/2026: joint_D source added)."""
     d = f"{base}/analyses/v4/{cohort}/20000bp/s_score_drivers_Obg"
-    if prior_source == "joint_D":
-        T = pd.read_csv(f"{d}/joint_cells_genes.tsv", sep="\t", usecols=["gene", "chr", "prior_D"], dtype={"chr": str})
-        T = T.rename(columns={"prior_D": "prior_sel_S"})
+    if prior_source in ("joint_D", "joint_B"):
+        col = "prior_" + prior_source[-1]
+        T = pd.read_csv(f"{d}/joint_cells_genes.tsv", sep="\t", usecols=["gene", "chr", col], dtype={"chr": str})
+        T = T.rename(columns={col: "prior_sel_S"})
     else:
         T = pd.read_csv(f"{d}/three_groups_sd1_genes.tsv", sep="\t", usecols=["gene", "target", "chr", "prior_sel_S"],
                         dtype={"chr": str})
@@ -236,7 +239,7 @@ def plot(results, bins, cohort, lams, out_png, prior_source):
         ax2 = ax.twinx()
         ax2.plot(x, pr, color=BLUE, lw=0.5, zorder=2)
         ax2.set_ylim(0, pr.max() * 1.1)
-        ax2.set_ylabel("prior (D)" if prior_source == "joint_D" else f"prior ({TARGET_OF_TYPE[typ]})", fontsize=8,
+        ax2.set_ylabel(f"prior ({prior_source[-1]})" if prior_source.startswith("joint") else f"prior ({TARGET_OF_TYPE[typ]})", fontsize=8,
                        color=BLUE)
         for a in (ax, ax2):
             a.tick_params(labelsize=7, colors=TEXT2); a.spines["top"].set_visible(False)
@@ -256,7 +259,7 @@ def main():
     ap.add_argument("--cohort", required=True, choices=sorted(GDC))
     ap.add_argument("--lambdas", default="50000,200000,1000000")
     ap.add_argument("--base", default=".")
-    ap.add_argument("--prior_source", default="joint_D", choices=["joint_D", "three_groups"])
+    ap.add_argument("--prior_source", default="joint_D", choices=["joint_D", "joint_B", "three_groups"])
     args = ap.parse_args()
     lams = [float(x) for x in args.lambdas.split(",")]
     base, cohort, g = args.base, args.cohort, GDC[args.cohort]
