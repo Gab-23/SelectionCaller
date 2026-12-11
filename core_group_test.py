@@ -78,6 +78,21 @@ NOTE (11/12/2026, Gab: assign contested predictors to the role where they "win m
   <forward_final_sets.tsv> --null_drop F1 F2 ...: per CNA layer, held-out deviance explained (ridge tuned, LOCO) of the
   final null set and of the same set without each Fi -> null_drop.tsv (dev_expl_full, dev_expl_without, share = drop /
   dev_expl_full), log_null_drop.txt; then exit.
+NOTE (11/12/2026, Gab: "now do step 2 on BRCA") --step2_null F1 F2 ...: GENERATIVE CNA NULL and its test.
+  Placement model per CNA layer: breakpoint propensity b(x) = probe density(x) x exp(alpha + x . beta) of the bin, beta
+    from the breakpoint GLM (offset log(patients x probe density), drivers +-1 Mb excluded, ridge tuned), fitted
+    LEAVE ONE CHROMOSOME OUT: b on a chromosome comes from the model fitted without it. Bins absent from the dataset
+    (blacklist / filtered) or without probes: b = 0 (no breakpoint possible there).
+  Events: every altered FOCAL segment (same filters as the breakpoints) keeps its patient, type and length in bins L;
+    its position is regenerated GENOME-WIDE (any chromosome where it fits, Claude's choice, as the "genome" decoys):
+    start s with probability b(s) b(s + L - 1) / Z_L (both ends must break). Expected events covering bin x =
+    sum over events of P(cover x), exact (prefix sums per distinct L; no sampling).
+  Nulls compared: exposure_only (beta = 0: probe density only, ~ the uniform decoys), null (the --step2_null
+    predictors), all (every group representative).
+  Read-out per protein-coding gene (GENCODE PC v45, symbol unique on its chromosome; its midpoint bin): observed focal
+    events covering it vs expected; score log2((obs + 1) / (exp + 1)); AP / base rate for CGC v103 genes with code A
+    (gains) / D (losses), tier 1 and tier 1+2, split by IntOGen driver of the cohort; calibration: median score of
+    non-CGC genes, Spearman obs vs exp over bins. Outputs step2_genes.tsv.gz, step2_summary.tsv, step2_bins.tsv.gz.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -124,6 +139,7 @@ p.add_argument("--forward_from", default=None, help="core_threshold.tsv: forward
 p.add_argument("--forward_shifts", type=int, default=20)
 p.add_argument("--forward_max_rounds", type=int, default=30)
 p.add_argument("--null_drop_from", default=None, help="forward_final_sets.tsv (NOTE 11/12/2026)")
+p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
 p.add_argument("--null_drop", nargs="*", default=[], help="predictors to drop one at a time from the null")
 p.add_argument("--forward_null", choices=["matched", "max"], default="max",
                help="matched: the winner vs its own shifts; max: the winner vs the best SHIFTED candidate of every shift "
@@ -138,7 +154,8 @@ out = a.out_dir or f"{R0}/analyses/v4/{a.cohort}/{a.bin_size}bp/core_group_test"
 os.makedirs(out, exist_ok=True)
 t0 = time.time()
 # NOTE (11/12/2026): step 1 writes its own log (it overwrote the log of the threshold run in the same folder)
-log_file = open(f"{out}/log_null_drop.txt" if a.null_drop_from is not None else
+log_file = open(f"{out}/log_step2.txt" if a.step2_null is not None else
+                f"{out}/log_null_drop.txt" if a.null_drop_from is not None else
                 f"{out}/log_forward.txt" if a.forward_from is not None else
                 f"{out}/log.txt" if a.step1_from is None else f"{out}/log_step1_core_{a.step1_core}.txt", "w")
 
@@ -481,6 +498,162 @@ if a.step1_from is not None:
     SM.to_csv(f"{out}/step1{tag}_summary.tsv", sep="\t", index=False)
     log("STEP 1 summary:\n" + SM.to_string(index=False))
     log(f"written {out}/step1{tag}_sets.tsv, step1{tag}_summary.tsv")
+    sys.exit(0)
+
+# ======================================== step 2: generative CNA null (NOTE 11/12/2026) ==============================
+def loco_logb(feats, layer):
+    """log(exp(alpha + x.beta)) per dataset bin, each chromosome predicted by the model fitted without it."""
+    X = D[feats].to_numpy(float)
+    bins, y, E = ROWS[layer]
+    if X.shape[1]:
+        devs = {r: heldout_dev(X, layer, r) for r in a.ridges}
+        ridge = min(devs, key=devs.get)
+    else:
+        ridge = 1.0
+    off = np.log(E)
+    out_eta = np.full(len(D), np.nan)
+    c_rows = CHR[bins]
+    for ch in CHROMS:
+        tr = c_rows != ch
+        Xtr = X[bins[tr]]
+        Xall_c = X[CHR == ch]
+        if X.shape[1]:
+            m, sd = np.nanmean(Xtr, 0), np.nanstd(Xtr, 0); sd[sd == 0] = 1
+            Ztr, Zc = np.nan_to_num((Xtr - m) / sd), np.nan_to_num((Xall_c - m) / sd)
+        else:
+            Ztr, Zc = np.zeros((tr.sum(), 0)), np.zeros(((CHR == ch).sum(), 0))
+        b = fit_poisson(np.hstack([np.ones((tr.sum(), 1)), Ztr]), y[tr], off[tr], ridge)
+        out_eta[CHR == ch] = b[0] + Zc @ b[1:]
+    return out_eta, ridge
+
+
+def step2_job(job):
+    name, feats, layer = job
+    eta, ridge = loco_logb(feats, layer)
+    return name, layer, ridge, eta
+
+
+if a.step2_null is not None:
+    missing = [f for f in a.step2_null if f not in D.columns]
+    if missing:
+        sys.exit(f"ERROR: --step2_null predictors not in the dataset: {missing}")
+    if not a.one_per_group:
+        sys.exit("ERROR: --step2_null needs --one_per_group (the 'all' null uses the group representatives)")
+    # global bin grid: every 100 kb position 1..last dataset bin of each chromosome, in genome order
+    grid_chr, grid_idx = [], []
+    for ch in CHROMS:
+        last = int(D.loc[D["chr"] == ch, "idx"].max())
+        grid_chr += [ch] * last; grid_idx += list(range(1, last + 1))
+    grid_chr, grid_idx = np.array(grid_chr), np.array(grid_idx)
+    gpos = {(c, i): k for k, (c, i) in enumerate(zip(grid_chr, grid_idx))}
+    d_to_g = np.array([gpos[(c, i)] for c, i in zip(D["chr"], D["idx"])])
+    chrom_end_g = np.zeros(len(grid_chr), np.int64)          # last grid index of the bin's chromosome
+    for ch in CHROMS:
+        k = np.where(grid_chr == ch)[0]; chrom_end_g[k] = k[-1]
+    NG = len(grid_chr)
+    # focal events in grid coordinates
+    ev = S[use].copy()
+    ev["layer"] = np.where(ev["seg_mean"] > 0, "cna_gain", "cna_loss")
+    ev = ev[ev["chr"].isin(CHROMS)]
+    ev["g0"] = [gpos.get((c, int(i)), -1) for c, i in zip(ev["chr"], ev["start"] // a.bin_size + 1)]
+    ev["g1"] = [gpos.get((c, int(i)), -1) for c, i in zip(ev["chr"], (ev["end"] - 1) // a.bin_size + 1)]
+    n_out = int(((ev["g0"] < 0) | (ev["g1"] < 0)).sum())
+    ev = ev[(ev["g0"] >= 0) & (ev["g1"] >= 0)]
+    ev["L"] = ev["g1"] - ev["g0"] + 1
+    log(f"STEP 2: focal events {len(ev)} ({ev['layer'].value_counts().to_dict()}); {n_out} with an end beyond the "
+        f"dataset bins dropped; grid {NG} bins; null predictors {a.step2_null}")
+    # observed events covering each grid bin
+    OBS = {}
+    for l in ["cna_gain", "cna_loss"]:
+        e = ev[ev["layer"] == l]
+        diff = np.zeros(NG + 1)
+        np.add.at(diff, e["g0"].to_numpy(), 1); np.add.at(diff, e["g1"].to_numpy() + 1, -1)
+        OBS[l] = np.cumsum(diff)[:NG]
+    probe_g = np.zeros(NG); probe_g[d_to_g] = D["probe_density"].to_numpy()
+    NULLS = {"exposure_only": [], "null": list(a.step2_null), "all": list(MODEL_FEATS)}
+    with Pool(min(a.workers, 6)) as pool:
+        ETA = pool.map(step2_job, [(nm, fs, l) for nm, fs in NULLS.items() for l in ["cna_gain", "cna_loss"]])
+    EXP, BPROP = {}, {}
+    for nm, l, ridge, eta in ETA:
+        b = np.zeros(NG)
+        ok = probe_g > 0
+        eta_g = np.full(NG, np.nan); eta_g[d_to_g] = eta
+        b[ok] = probe_g[ok] * np.exp(eta_g[ok] - np.nanmax(eta_g[ok]))   # common scale; cancels in Z_L
+        b = np.nan_to_num(b)
+        e = ev[ev["layer"] == l]
+        expv = np.zeros(NG)
+        for L, n_L in e["L"].value_counts().items():
+            L = int(L)
+            starts = np.arange(NG - L + 1)
+            valid = starts + L - 1 <= chrom_end_g[starts]
+            w = np.zeros(NG)
+            w[starts[valid]] = b[starts[valid]] * b[starts[valid] + L - 1]
+            Z = w.sum()
+            if Z <= 0:
+                sys.exit(f"ERROR: no valid placement for events of {L} bins ({nm}, {l})")
+            cs = np.concatenate([[0.0], np.cumsum(w)])
+            x = np.arange(NG)
+            cover = cs[x + 1] - cs[np.maximum(x - L + 1, 0)]
+            expv += n_L * cover / Z
+        if not np.isclose(expv.sum(), (e["L"]).sum()):
+            sys.exit(f"ERROR: expected coverage {expv.sum():.1f} != total event length {e['L'].sum()} ({nm}, {l})")
+        EXP[(nm, l)] = expv
+        BPROP[(nm, l)] = b
+        log(f"  {nm} {l}: ridge {ridge:g}; Spearman obs vs exp over bins with probes "
+            f"{pd.Series(OBS[l][ok]).corr(pd.Series(expv[ok]), method='spearman'):.3f}")
+    # genes
+    GB = pd.read_csv(f"{R0}/resources/reference_data/gencode/PC/v45_gene.sorted.bed", sep="\t", header=None,
+                     usecols=[0, 1, 2, 3, 4], names=["chr", "start", "end", "ensg", "gene"])
+    GB["chr"] = GB["chr"].astype(str).str.replace("chr", "", regex=False)
+    GB["ensg"] = GB["ensg"].str.split(".").str[0]
+    dup = GB.duplicated(["chr", "gene"], keep=False)
+    GB = GB[~dup & GB["chr"].isin(CHROMS)].copy()
+    GB["g"] = [gpos.get((c, int(m) // a.bin_size + 1), -1) for c, m in zip(GB["chr"], (GB["start"] + GB["end"]) // 2)]
+    n_nobin = int((GB["g"] < 0).sum())
+    GB = GB[GB["g"] >= 0]
+    GB = GB[probe_g[GB["g"].to_numpy()] > 0]
+    log(f"  genes: {len(GB)} protein-coding genes with a unique symbol on their chromosome and a probed midpoint bin "
+        f"({int(dup.sum())} duplicated-symbol records and {n_nobin} genes beyond the grid removed)")
+    CG = pd.read_csv(f"{R0}/resources/COSMIC/cancer_gene_census/Cosmic_CancerGeneCensus_v103_GRCh38.tsv", sep="\t", dtype=str)
+    codes = CG["MUTATION_TYPES"].fillna("").str.split(",").apply(lambda xs: {x.strip() for x in xs})
+    CG["ensg"] = CG["SYNONYMS"].fillna("").str.extract(r"(ENSG\d+)", expand=False)
+    for code in ("A", "D"):
+        sub = CG[codes.apply(lambda s_: code in s_)]
+        by_sym = dict(zip(sub["GENE_SYMBOL"], sub["TIER"].astype(int)))
+        by_ensg = dict(zip(sub["ensg"].dropna(), sub.loc[sub["ensg"].notna(), "TIER"].astype(int)))
+        t = GB["gene"].map(by_sym)
+        t = t.fillna(GB["ensg"].map(by_ensg))
+        GB[f"cgc_{code}"] = t.fillna(0).astype(int)
+        log(f"  CGC {code}: {len(sub)} genes, {int((GB[f'cgc_{code}'] > 0).sum())} in the gene set")
+    GB["intogen"] = GB["gene"].isin(drivers)
+    from sklearn.metrics import average_precision_score
+    rows2 = []
+    for l, code in (("cna_gain", "A"), ("cna_loss", "D")):
+        GB[f"obs_{l}"] = OBS[l][GB["g"].to_numpy()]
+        for nm in NULLS:
+            ex = EXP[(nm, l)][GB["g"].to_numpy()]
+            GB[f"exp_{nm}_{l}"] = ex
+            sc = np.log2((GB[f"obs_{l}"] + 1) / (ex + 1))
+            GB[f"score_{nm}_{l}"] = sc
+            for tier_name, tiers in (("tier1", {1}), ("tier1+2", {1, 2})):
+                pos = GB[f"cgc_{code}"].isin(tiers).to_numpy()
+                for subset, m in (("all", np.ones(len(GB), bool)), ("IntOGen", ~pos | GB["intogen"].to_numpy()),
+                                  ("not_IntOGen", ~pos | ~GB["intogen"].to_numpy())):
+                    yy = pos[m]
+                    rows2.append({"layer": l, "null": nm, "cgc": f"{code}_{tier_name}", "subset": subset,
+                                  "n_pos": int(yy.sum()), "n_genes": int(m.sum()),
+                                  "ap_over_base": average_precision_score(yy, sc.to_numpy()[m]) / yy.mean() if yy.sum() else np.nan,
+                                  "median_score_nonCGC": float(np.median(sc.to_numpy()[~pos])),
+                                  "share_nonCGC_obs_gt_exp": float((GB[f"obs_{l}"].to_numpy()[~pos] > ex[~pos]).mean())})
+    S2 = pd.DataFrame(rows2)
+    S2.to_csv(f"{out}/step2_summary.tsv", sep="\t", index=False)
+    GB.drop(columns="g").to_csv(f"{out}/step2_genes.tsv.gz", sep="\t", index=False)
+    pd.DataFrame({"chr": grid_chr, "idx": grid_idx, "probe_density": probe_g}
+                 | {f"obs_{l}": OBS[l] for l in OBS} | {f"exp_{nm}_{l}": v for (nm, l), v in EXP.items()}
+                 | {f"b_{nm}_{l}": v for (nm, l), v in BPROP.items()}).to_csv(
+        f"{out}/step2_bins.tsv.gz", sep="\t", index=False)
+    log("STEP 2 summary (subset all):\n" + S2[S2["subset"] == "all"].round(4).to_string(index=False))
+    log(f"written {out}/step2_summary.tsv, step2_genes.tsv.gz, step2_bins.tsv.gz")
     sys.exit(0)
 
 # ======================================== null without one predictor (NOTE 11/12/2026) ==============================
