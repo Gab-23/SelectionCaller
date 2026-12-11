@@ -100,6 +100,9 @@ p.add_argument("--syn_counts", default=None, help="copy_neutral_syn/syn_counts.t
 p.add_argument("--min_neutral_patients", type=int, default=20)
 p.add_argument("--step1_from", default=None, help="core_threshold.tsv: run step 1 (set comparison), NOTE 11/12/2026")
 p.add_argument("--n_random", type=int, default=200)
+p.add_argument("--step1_core", choices=["O", "all"], default="O",
+               help="step 1 reference set: core_O (not S on mutations) or core_all (every core group, no O/S filter; "
+                    "NOTE 11/12/2026, Gab: drop the O/S definition); random sets have its size")
 p.add_argument("--desert_dist", type=float, default=500_000)
 p.add_argument("--n_shifts", type=int, default=100)
 p.add_argument("--seed", type=int, default=1)
@@ -110,7 +113,8 @@ R0 = a.root
 out = a.out_dir or f"{R0}/analyses/v4/{a.cohort}/{a.bin_size}bp/core_group_test"
 os.makedirs(out, exist_ok=True)
 t0 = time.time()
-log_file = open(f"{out}/log.txt", "w")
+# NOTE (11/12/2026): step 1 writes its own log (it overwrote the log of the threshold run in the same folder)
+log_file = open(f"{out}/log.txt" if a.step1_from is None else f"{out}/log_step1_core_{a.step1_core}.txt", "w")
 
 
 def log(msg):
@@ -405,12 +409,15 @@ if a.step1_from is not None:
     is_s_group = core["mut_O_members"].eq("") & core["mut_unlabelled_members"].eq("")
     SETS = {"core_O": core.loc[~is_s_group, "representative"].tolist(),
             "core_S": core.loc[is_s_group, "representative"].tolist(),
+            "core_all": core["representative"].tolist(),
             "all": list(MODEL_FEATS)}
-    k_core = len(SETS["core_O"])
+    ref = "core_O" if a.step1_core == "O" else "core_all"
+    k_core = len(SETS[ref])
     rng_sets = np.random.default_rng(a.seed)
     for i in range(a.n_random):
         SETS[f"random_{i + 1}"] = [MODEL_FEATS[j] for j in rng_sets.choice(len(MODEL_FEATS), k_core, replace=False)]
-    log(f"STEP 1: core_O {SETS['core_O']}; core_S {SETS['core_S']}; all {len(SETS['all'])}; {a.n_random} random sets of {k_core}")
+    log(f"STEP 1: core_O {SETS['core_O']}; core_S {SETS['core_S']}; core_all {SETS['core_all']}; all "
+        f"{len(SETS['all'])}; {a.n_random} random sets of {k_core} (size of {ref})")
     gpc = D["num.overlapping.genes_protein_coding"].fillna(0).to_numpy()
     dgc = D["dist.to.closest.gene_protein_coding"].to_numpy()        # already log10(1 + bp), NA -> 2 Mb
     desert_bin = (gpc == 0) & (dgc >= np.log10(1 + a.desert_dist))
@@ -430,11 +437,12 @@ if a.step1_from is not None:
                          "predictors": ",".join(SETS[name])})
     S1 = pd.DataFrame(out1)
     S1["kind"] = np.where(S1["set"].str.startswith("random_"), "random", S1["set"])
-    S1.sort_values(["layer", "kind", "set"]).to_csv(f"{out}/step1_sets.tsv", sep="\t", index=False)
+    tag = "" if a.step1_core == "O" else "_core_all"     # NOTE (11/12/2026): separate files per reference set
+    S1.sort_values(["layer", "kind", "set"]).to_csv(f"{out}/step1{tag}_sets.tsv", sep="\t", index=False)
     summ = []
     for l in CNA:
         rnd = S1[(S1["layer"] == l) & (S1["kind"] == "random")]
-        for name in ("core_O", "core_S", "all"):
+        for name in ("core_O", "core_S", "core_all", "all"):
             row = S1[(S1["layer"] == l) & (S1["set"] == name)].iloc[0]
             r = {"layer": l, "set": name, "n_predictors": row["n_predictors"]}
             for sc in ("all", "desert"):
@@ -444,9 +452,9 @@ if a.step1_from is not None:
                       f"share_random_beaten_{sc}": (rnd[f"dev_expl_{sc}"] < v).mean()}
             summ.append(r)
     SM = pd.DataFrame(summ)
-    SM.to_csv(f"{out}/step1_summary.tsv", sep="\t", index=False)
+    SM.to_csv(f"{out}/step1{tag}_summary.tsv", sep="\t", index=False)
     log("STEP 1 summary:\n" + SM.to_string(index=False))
-    log(f"written {out}/step1_sets.tsv, step1_summary.tsv")
+    log(f"written {out}/step1{tag}_sets.tsv, step1{tag}_summary.tsv")
     sys.exit(0)
 
 # ======================================== reference fits =============================================================
