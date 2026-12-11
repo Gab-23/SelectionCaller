@@ -149,6 +149,8 @@ p.add_argument("--forward_from", default=None, help="core_threshold.tsv: forward
 p.add_argument("--forward_shifts", type=int, default=20)
 p.add_argument("--forward_max_rounds", type=int, default=30)
 p.add_argument("--null_drop_from", default=None, help="forward_final_sets.tsv (NOTE 11/12/2026)")
+p.add_argument("--merge_gap", type=float, default=0,
+               help="merge same-type altered segments of a patient closer than this (bp) into events (NOTE 11/12/2026)")
 p.add_argument("--length_weight", choices=["none", "inverse"], default="none",
                help="weight of each breakpoint by its segment length (NOTE 11/12/2026)")
 p.add_argument("--drop_driver_segments", action="store_true",
@@ -291,7 +293,39 @@ S["scale"] = scale
 log(f"segments: {len(S)} in {n_patients} patients; altered {int(altered.sum())}; altered by scale "
     f"{S.loc[altered, 'scale'].value_counts().to_dict()} -> breakpoints of focal segments only")
 use = altered & (S["scale"] == "focal")
-use_bp = use.copy()
+# NOTE (11/12/2026, Gab: "merge nearby segments into events, then refit"): --merge_gap G > 0: per patient x
+# chromosome x type (gain / loss), ALTERED segments whose gap to the previous same-type segment is <= G bp are one
+# event (whatever lies in between); events are classified focal / arm / chromosome (same --whole_frac rule) AFTER
+# merging; breakpoints = the two outer ends of each focal event (chromosome ends excluded as before). The driver filter
+# and the length weight act on events. Default 0 = segments as before. Step-2 placed events stay segments.
+if a.merge_gap > 0:
+    A = S[altered & S["chr"].isin(chrom_end.index)].copy()
+    A["type"] = np.where(A["seg_mean"] > 0, 1, -1)
+    A = A.sort_values(["sample", "chr", "type", "start"])
+    # furthest end so far (running max): robust to overlapping or nested segments
+    A["end_so_far"] = A.groupby(["sample", "chr", "type"])["end"].cummax()
+    prev_end = A.groupby(["sample", "chr", "type"])["end_so_far"].shift()
+    A["event"] = (prev_end.isna() | ((A["start"] - prev_end) > a.merge_gap)).cumsum()
+    BS = A.groupby("event").agg(sample=("sample", "first"), chr=("chr", "first"), seg_mean=("type", "first"),
+                                start=("start", "min"), end=("end", "max"), n_segments=("start", "size"),
+                                first_of_chr=("first_of_chr", "any"), last_of_chr=("last_of_chr", "any")).reset_index(drop=True)
+    cs_e = BS["chr"].map(CEN["cs"]).to_numpy(float)
+    ce_e = BS["chr"].map(CEN["ce"]).to_numpy(float)
+    cend_e = BS["chr"].map(chrom_end).to_numpy(float)
+    st_e, en_e = BS["start"].to_numpy(float), BS["end"].to_numpy(float)
+    cov_chr_e = (np.minimum(en_e, cend_e) - np.maximum(st_e, 0)) / cend_e
+    cov_p_e = np.clip(np.minimum(en_e, cs_e) - st_e, 0, None) / cs_e
+    cov_q_e = np.clip(np.minimum(en_e, cend_e) - np.maximum(st_e, ce_e), 0, None) / np.clip(cend_e - ce_e, 1, None)
+    BS["scale"] = np.where(cov_chr_e >= a.whole_frac, "chromosome",
+                           np.where((cov_p_e >= a.whole_frac) | (cov_q_e >= a.whole_frac), "arm", "focal"))
+    use_src = BS["scale"] == "focal"
+    unit = "events"
+    log(f"--merge_gap {a.merge_gap:g}: {len(A)} altered segments -> {len(BS)} events ({int((BS['n_segments'] > 1).sum())} "
+        f"with > 1 segment, max {BS['n_segments'].max()}); events by scale "
+        f"{BS.groupby([np.where(BS['seg_mean'] > 0, 'gain', 'loss'), 'scale']).size().to_dict()}")
+else:
+    BS, use_src, unit = S, use, "segments"
+use_bp = use_src.copy()
 if a.drop_driver_segments:
     # NOTE (11/12/2026): whole focal segments touching an IntOGen driver are removed from the breakpoint counts
     I0 = pd.read_csv(f"{R0}/resources/IntOGen/IntOGen-Drivers-20240920/Compendium_Cancer_Genes.tsv", sep="\t",
@@ -303,28 +337,28 @@ if a.drop_driver_segments:
     G0 = G0[G0["gene"].isin(drv0)]
     if G0.empty:
         sys.exit(f"ERROR: --drop_driver_segments: no IntOGen {a.cohort} driver with GENCODE PC coordinates")
-    touch = np.zeros(len(S), bool)
-    for c, rows_c in S[use].groupby("chr").groups.items():
+    touch = np.zeros(len(BS), bool)
+    for c, rows_c in BS[use_src].groupby("chr").groups.items():
         g = G0[G0["chr"] == c]
         if g.empty:
             continue
         gs, ge = np.sort(g["start"].to_numpy()), np.sort(g["end"].to_numpy())
         # genes overlapping [start, end) = #(gene start < end) - #(gene end <= start)
-        n_ov = (np.searchsorted(gs, S.loc[rows_c, "end"].to_numpy(), "left")
-                - np.searchsorted(ge, S.loc[rows_c, "start"].to_numpy(), "right"))
-        touch[S.index.get_indexer(rows_c)] = n_ov > 0
-    use_bp = use & ~touch
-    for t_name, t_mask in (("gain", S["seg_mean"] > 0), ("loss", S["seg_mean"] < 0)):
-        log(f"  --drop_driver_segments: {t_name} focal segments {int((use & t_mask).sum())}, touching one of "
-            f"{G0['gene'].nunique()} IntOGen {a.cohort} drivers {int((use & t_mask & touch).sum())} -> removed; "
+        n_ov = (np.searchsorted(gs, BS.loc[rows_c, "end"].to_numpy(), "left")
+                - np.searchsorted(ge, BS.loc[rows_c, "start"].to_numpy(), "right"))
+        touch[BS.index.get_indexer(rows_c)] = n_ov > 0
+    use_bp = use_src & ~touch
+    for t_name, t_mask in (("gain", BS["seg_mean"] > 0), ("loss", BS["seg_mean"] < 0)):
+        log(f"  --drop_driver_segments: {t_name} focal {unit} {int((use_src & t_mask).sum())}, touching one of "
+            f"{G0['gene'].nunique()} IntOGen {a.cohort} drivers {int((use_src & t_mask & touch).sum())} -> removed; "
             f"kept {int((use_bp & t_mask).sum())}")
 bp_rows = []
 for side, skip_col in (("start", "first_of_chr"), ("end", "last_of_chr")):
-    m = use_bp & ~S[skip_col]
-    seg_len_mb = (S.loc[m, "end"] - S.loc[m, "start"]) / 1e6
+    m = use_bp & ~BS[skip_col]
+    seg_len_mb = (BS.loc[m, "end"] - BS.loc[m, "start"]) / 1e6
     w_bp = np.minimum(1.0, 1.0 / seg_len_mb) if a.length_weight == "inverse" else np.ones(int(m.sum()))
-    bp_rows.append(pd.DataFrame({"sample": S.loc[m, "sample"], "chr": S.loc[m, "chr"], "pos": S.loc[m, side],
-                                 "layer": np.where(S.loc[m, "seg_mean"] > 0, "cna_gain", "cna_loss"), "w": w_bp}))
+    bp_rows.append(pd.DataFrame({"sample": BS.loc[m, "sample"], "chr": BS.loc[m, "chr"], "pos": BS.loc[m, side],
+                                 "layer": np.where(BS.loc[m, "seg_mean"] > 0, "cna_gain", "cna_loss"), "w": w_bp}))
 BP = pd.concat(bp_rows, ignore_index=True)
 BP["binID"] = BP["chr"] + "_" + (BP["pos"] // a.bin_size + 1).astype(int).astype(str)
 n_before = len(BP)
