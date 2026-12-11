@@ -41,6 +41,15 @@ Outputs (--out_dir, default analyses/v4/<C>/100000bp/core_group_test):
   null_gains.tsv.gz     every null gain (group, shift, layer)
   layer_counts.tsv      per bin: counts, exposures, kept or not (driver window)
   log.txt
+NOTE (11/12/2026, Gab, after the first run: no test of core membership, threshold rule instead):
+  --redundancy_rho 0.7 --one_per_group: ONE randomly chosen member per group (seed --rep_seed) enters the models;
+  --n_shifts 0: no shift test (core_test.tsv / null_gains.tsv.gz not written);
+  core_threshold.tsv: per group, the representative's full-data coefficient per layer; core = |coef| >= --thr in EVERY
+    layer (the 04/12 threshold rule, log rate per SD); a core representative brings back all members of its group,
+    each with its mutation labels;
+  fixes: --syn_counts <copy_neutral_syn/syn_counts.tsv> (make_copy_neutral_syn_counts.py; dosage removed): syn count =
+    syn_neutral, exposure = wsites_syn x n_neutral / n_cases, rows need n_neutral >= --min_neutral_patients (as
+    pilot_pooled_background.py); ridge grid extended to 1e7 (the first run chose the top of the old grid, 1e4).
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -71,7 +80,12 @@ p.add_argument("--min_exonic_bp", type=float, default=500)
 p.add_argument("--whole_frac", type=float, default=0.9)
 p.add_argument("--driver_window", type=int, default=1_000_000)
 p.add_argument("--redundancy_rho", type=float, default=0.5)
-p.add_argument("--ridges", type=float, nargs="+", default=[1, 10, 100, 1000, 10000])
+p.add_argument("--ridges", type=float, nargs="+", default=[1, 10, 100, 1000, 1e4, 1e5, 1e6, 1e7])   # NOTE (11/12/2026): was up to 1e4
+p.add_argument("--one_per_group", action="store_true", help="one random member per group in the models (NOTE 11/12/2026)")
+p.add_argument("--rep_seed", type=int, default=1)
+p.add_argument("--thr", type=float, default=0.01, help="threshold rule: |coef| >= thr in every layer")
+p.add_argument("--syn_counts", default=None, help="copy_neutral_syn/syn_counts.tsv (dosage-free syn, NOTE 11/12/2026)")
+p.add_argument("--min_neutral_patients", type=int, default=20)
 p.add_argument("--n_shifts", type=int, default=100)
 p.add_argument("--seed", type=int, default=1)
 p.add_argument("--workers", type=int, default=30)
@@ -148,6 +162,18 @@ GROUPS = sorted(G["group"].unique())
 cols_of = {g: np.where(G["group"].to_numpy() == g)[0] for g in GROUPS}
 log(f"groups (complete linkage, |rho| >= {a.redundancy_rho}): {len(GROUPS)} from {len(FEATS)} features; "
     f"largest {G['group'].value_counts().max()}")
+MEMBERS = {g: [FEATS[j] for j in cols_of[g]] for g in GROUPS}
+if a.one_per_group:
+    rng_rep = np.random.default_rng(a.rep_seed)
+    REP = {g: MEMBERS[g][int(rng_rep.integers(len(MEMBERS[g])))] for g in GROUPS}
+    MODEL_FEATS = [REP[g] for g in GROUPS]
+    cols_of = {g: np.array([i]) for i, g in enumerate(GROUPS)}       # column of the representative in the model
+    G["representative"] = G["group"].map(REP)
+    G.to_csv(f"{out}/groups.tsv", sep="\t", index=False)
+    log(f"one random member per group (seed {a.rep_seed}): {len(MODEL_FEATS)} model predictors; representatives of "
+        f"multi-member groups: " + "; ".join(f"{REP[g]} <- {','.join(MEMBERS[g])}" for g in GROUPS if len(MEMBERS[g]) > 1))
+else:
+    MODEL_FEATS = list(FEATS)
 
 # ======================================== CNA breakpoints (arm / chromosome-level segments removed) ==================
 S = pd.read_csv(f"{R0}/{SEGMENTS[a.cohort]}", sep="\t", header=None,
@@ -233,17 +259,30 @@ log(f"bins within {a.driver_window} bp of a driver: {int(near.sum())} of {len(D)
 # ======================================== rows per layer =============================================================
 syn_ok = (D["cds_bp"] >= a.min_exonic_bp) & (D["wsites_syn"] > 0) & D["mut_n_syn"].notna() & ~D["driver_window"]
 cna_ok = (D["probe_density"] > 0) & ~D["driver_window"]
-ROWS = {"syn": (np.where(syn_ok)[0], D.loc[syn_ok, "mut_n_syn"].to_numpy(float), D.loc[syn_ok, "wsites_syn"].to_numpy())}
+syn_y, syn_E = D["mut_n_syn"].to_numpy(float), D["wsites_syn"].to_numpy(float)
+if a.syn_counts is not None:
+    SC = D[["binID"]].merge(pd.read_csv(f"{R0}/{a.syn_counts}", sep="\t", dtype={"binID": str}), on="binID", how="left")
+    missing_cols = {"syn_neutral", "n_cases", "n_neutral"} - set(SC.columns)
+    if missing_cols:
+        sys.exit(f"ERROR: {a.syn_counts} lacks columns {sorted(missing_cols)} (make_copy_neutral_syn_counts.py output)")
+    n_before = int(syn_ok.sum())
+    syn_ok = syn_ok & SC["n_neutral"].notna().to_numpy() & (SC["n_neutral"] >= a.min_neutral_patients).to_numpy()
+    syn_y = SC["syn_neutral"].to_numpy(float)
+    syn_E = syn_E * (SC["n_neutral"] / SC["n_cases"]).to_numpy()   # only copy-neutral patients can contribute
+    log(f"--syn_counts {a.syn_counts}: syn = copy-neutral synonymous; rows {n_before} -> {int(syn_ok.sum())} "
+        f"(n_neutral >= {a.min_neutral_patients}); events all {D.loc[syn_ok, 'mut_n_syn'].sum():.0f} -> neutral "
+        f"{syn_y[syn_ok.to_numpy()].sum():.0f}")
+ROWS = {"syn": (np.where(syn_ok)[0], syn_y[syn_ok.to_numpy()], syn_E[syn_ok.to_numpy()])}
 for l in ("cna_gain", "cna_loss"):
     ROWS[l] = (np.where(cna_ok)[0], D.loc[cna_ok, l].to_numpy(float), n_patients * D.loc[cna_ok, "probe_density"].to_numpy())
 for l in LAYERS:
     log(f"  {l}: {len(ROWS[l][0])} bins, {ROWS[l][1].sum():.0f} events")
 D[["binID", "mut_n_syn", "wsites_syn", "cna_gain", "cna_loss", "probe_density", "driver_window"]].to_csv(
     f"{out}/layer_counts.tsv", sep="\t", index=False)
-X_all = D[FEATS].to_numpy(float)
+X_all = D[MODEL_FEATS].to_numpy(float)
 na_share = np.isnan(X_all).mean(0)
 log(f"features with NA (set to the training mean after z-scoring): "
-    + ", ".join(f"{f} {v:.1%}" for f, v in zip(FEATS, na_share) if v > 0))
+    + ", ".join(f"{f} {v:.1%}" for f, v in zip(MODEL_FEATS, na_share) if v > 0))
 CHR = D["chr"].to_numpy()
 CHROMS = list(dict.fromkeys(CHR))
 
@@ -328,7 +367,7 @@ def de(dev, l):
 
 
 def reduced_and_marginal(g):
-    keep = np.setdiff1d(np.arange(len(FEATS)), cols_of[g])
+    keep = np.setdiff1d(np.arange(len(MODEL_FEATS)), cols_of[g])
     res = {}
     for l in LAYERS:
         res[l] = (heldout_dev(X_all[:, keep], l, RIDGE[l]), heldout_dev(X_all[:, cols_of[g]], l, RIDGE[l]))
@@ -344,18 +383,20 @@ def null_job(job):
 
 rng = np.random.default_rng(a.seed)
 n = len(D)
+RUN_TEST = a.n_shifts > 0      # NOTE (11/12/2026): --n_shifts 0 = threshold rule only, no shift test
 jobs = [(g, kk, int(rng.integers(int(0.1 * n), int(0.9 * n)))) for g in GROUPS for kk in range(a.n_shifts)]
-with Pool(a.workers) as pool:
-    RED = dict(pool.map(reduced_and_marginal, GROUPS))
+with Pool(a.workers if RUN_TEST else 1) as pool:
+    RED = dict(pool.map(reduced_and_marginal, GROUPS)) if RUN_TEST else {}
     log(f"reduced and marginal fits done ({len(GROUPS)} groups); {len(jobs)} null jobs")
     NULL = []
-    for i, (g, kk, res) in enumerate(pool.imap_unordered(null_job, jobs, chunksize=4)):
+    for i, (g, kk, res) in enumerate(pool.imap_unordered(null_job, jobs, chunksize=4) if RUN_TEST else []):
         for l in LAYERS:
             NULL.append((g, kk, l, de(res[l], l) - de(RED[g][l][0], l)))
         if (i + 1) % max(1, len(jobs) // 20) == 0:
             log(f"  null jobs {i + 1}/{len(jobs)}")
 NL = pd.DataFrame(NULL, columns=["group", "shift", "layer", "gain_null"])
-NL.to_csv(f"{out}/null_gains.tsv.gz", sep="\t", index=False)
+if RUN_TEST:
+    NL.to_csv(f"{out}/null_gains.tsv.gz", sep="\t", index=False)
 
 # ======================================== full-data coefficients (signs) ============================================
 coef_rows = []
@@ -363,7 +404,7 @@ for l in LAYERS:
     bins, y, E = ROWS[l]
     X = X_all[bins]; m, s = np.nanmean(X, 0), np.nanstd(X, 0); s[s == 0] = 1
     b = fit_poisson(np.hstack([np.ones((len(bins), 1)), np.nan_to_num((X - m) / s)]), y, np.log(E), RIDGE[l])
-    coef_rows += [(l, f, b[1 + j]) for j, f in enumerate(FEATS)]
+    coef_rows += [(l, f, b[1 + j]) for j, f in enumerate(MODEL_FEATS)]
 CO = pd.DataFrame(coef_rows, columns=["layer", "feature", "coef"])
 CO.to_csv(f"{out}/coefficients.tsv", sep="\t", index=False)
 coef = CO.pivot(index="feature", columns="layer", values="coef")
@@ -379,10 +420,37 @@ no_label = [f for f in FEATS if not all(f in lab[c].index for c in lab)]
 if no_label:
     log(f"features without mutation labels (treated as not O, not S): {no_label}")
 
+# ======================================== threshold rule (NOTE 11/12/2026) =========================================
+trows = []
+for g in GROUPS:
+    rep_f = MODEL_FEATS[cols_of[g][0]] if a.one_per_group else None
+    r = {"group": g, "representative": rep_f or "", "members": ",".join(MEMBERS[g]), "n_members": len(MEMBERS[g])}
+    for l in LAYERS:
+        if a.one_per_group:
+            r[f"coef_{l}"] = coef.at[rep_f, l]
+        else:   # without representatives: the member with the largest |coef| in the layer
+            cl = coef.loc[MEMBERS[g], l]
+            r[f"coef_{l}"] = cl.loc[cl.abs().idxmax()]
+    r["core"] = all(abs(r[f"coef_{l}"]) >= a.thr for l in LAYERS)
+    r["mut_O_members"] = ",".join(f for f in MEMBERS[g] if is_O[f] and not is_S[f])
+    r["mut_S_members"] = ",".join(f for f in MEMBERS[g] if is_S[f])
+    r["mut_unlabelled_members"] = ",".join(f for f in MEMBERS[g] if not is_O[f] and not is_S[f])
+    trows.append(r)
+TT = pd.DataFrame(trows).sort_values(["core", "group"], ascending=[False, True]).reset_index(drop=True)
+TT.to_csv(f"{out}/core_threshold.tsv", sep="\t", index=False)
+for l in LAYERS:
+    log(f"  {l}: ridge {RIDGE[l]:g}, held-out dev explained full model {de(DEV_FULL[l], l):.4f}")
+log(f"threshold rule |coef| >= {a.thr} in every layer: {int(TT['core'].sum())} core groups of {len(TT)}\n"
+    + TT[TT["core"]][["representative", "members", "coef_syn", "coef_cna_gain", "coef_cna_loss", "mut_O_members",
+                      "mut_S_members"]].to_string(index=False))
+if not RUN_TEST:
+    log(f"written {out}/ (no shift test: --n_shifts 0)")
+    sys.exit(0)
+
 # ======================================== summary ===================================================================
 rows = []
 for g in GROUPS:
-    members = [FEATS[j] for j in cols_of[g]]
+    members = MEMBERS[g]
     r = {"group": g, "members": ",".join(members), "n_members": len(members)}
     ps = []
     for l in LAYERS:
@@ -391,7 +459,7 @@ for g in GROUPS:
         pv = (1 + np.sum(nul >= obs)) / (len(nul) + 1)
         ps.append(pv)
         # sign: of the member with the largest |coef| in this layer
-        cl = coef.loc[members, l]
+        cl = coef.loc[[m for m in members if m in coef.index], l]
         r |= {f"gain_{l}": obs, f"null_mean_{l}": nul.mean(), f"null_q95_{l}": np.quantile(nul, 0.95), f"p_{l}": pv,
               f"marginal_{l}": de(RED[g][l][1], l), f"sign_{l}": "+" if cl.loc[cl.abs().idxmax()] > 0 else "-"}
     r["p_core"] = max(ps)
