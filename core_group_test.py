@@ -103,6 +103,21 @@ NOTE (11/12/2026, Gab: "inverse length" fixed weight - the longer the event, the
   patient x layer x bin the LARGEST weight is kept (a short event ending there counts as short), and bin counts are
   sums of weights (non-integer: the Poisson fit works the same, deviances are not comparable with unweighted runs).
   Exposure, filters and step-2 events are unchanged. Default 'none' = previous behaviour (weight 1).
+NOTE (13/12/2026, Gab: "clean target first: censored edges, gap rule and probed arm length"). Top breakpoint spikes
+  sat at centromere / heterochromatin edges: an end next to a region without probes is CENSORED (the event reached at
+  least there, its true end is unknown), like a chromosome end, and carries no information on breakpoint placement.
+  --censor_gap G > 0: per patient x chromosome, ALL segments (altered or not) sorted by start; a segment START is
+    censored if the gap to the furthest end of the patient's previous segments is > G bp, an END if the gap to the
+    patient's next segment start is > G bp (segment boundaries are probes, so such a gap has no probes). With
+    --merge_gap, an event inherits the censoring of its outermost start / end. Censored ends are skipped like the
+    chromosome ends; dropped counts are logged per side and layer. Default 0 = off (previous behaviour).
+  --probed_arms (needs --censor_gap): UNPROBED regions = union over patients of the gaps > G between consecutive
+    segments (same array for every patient: a gap in one patient's segmentation is a probe-free stretch for all);
+    the --whole_frac rule then uses PROBED bp (bp minus unprobed bp) for the chromosome, the arm and the segment's
+    overlap, so a whole-arm event is not called focal because the heterochromatin cannot be covered. Unprobed bp per
+    chromosome arm are logged. Applied to the chromosome-level rule as well as the arm rule (same reason).
+  Why not the union of segment coverage (proposed first): GDC segments can SPAN probe-free regions (e.g. one BRCA
+  segment chr1:113.6-161.9 Mb crosses the centromere and 1q12), so coverage marks heterochromatin as probed.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -153,6 +168,10 @@ p.add_argument("--merge_gap", type=float, default=0,
                help="merge same-type altered segments of a patient closer than this (bp) into events (NOTE 11/12/2026)")
 p.add_argument("--length_weight", choices=["none", "inverse"], default="none",
                help="weight of each breakpoint by its segment length (NOTE 11/12/2026)")
+p.add_argument("--censor_gap", type=float, default=0,
+               help="segment ends next to a probe-free gap > this (bp) are censored, not breakpoints (NOTE 13/12/2026)")
+p.add_argument("--probed_arms", action="store_true",
+               help="arm / chromosome rule on probed bp (unprobed = gaps > --censor_gap; NOTE 13/12/2026)")
 p.add_argument("--drop_driver_segments", action="store_true",
                help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
@@ -262,6 +281,79 @@ n_patients = S["sample"].nunique()
 grp = S.groupby(["sample", "chr"])
 S["first_of_chr"] = grp.cumcount() == 0
 S["last_of_chr"] = grp.cumcount(ascending=False) == 0
+# NOTE (13/12/2026): censored ends (--censor_gap) and unprobed regions (--probed_arms), from ALL segments of a patient
+if a.probed_arms and a.censor_gap <= 0:
+    sys.exit("ERROR: --probed_arms needs --censor_gap > 0 (unprobed regions are the gaps > --censor_gap)")
+# furthest end of the patient's previous segments (running max: robust to overlapping or nested segments)
+prev_end_all = S.groupby(["sample", "chr"])["end"].cummax().groupby([S["sample"], S["chr"]]).shift()
+next_start_all = S.groupby(["sample", "chr"])["start"].shift(-1)
+S["gap_before"] = S["start"] - prev_end_all          # NaN for the first segment of the chromosome
+S["gap_after"] = next_start_all - S["end"]           # NaN for the last segment of the chromosome
+S["censor_start"] = (S["gap_before"] > a.censor_gap) if a.censor_gap > 0 else False
+S["censor_end"] = (S["gap_after"] > a.censor_gap) if a.censor_gap > 0 else False
+UNPROBED = {}                                        # chr -> (starts, ends, cumulative bp before each interval)
+if a.probed_arms:
+    # gaps between consecutive segments, plus the stretch before the first / after the last segment of the patient
+    # (chromosome start = 0, end = last dataset bin; e.g. acrocentric p arms have no probes at all)
+    chrom_end_bp = D.groupby("chr")["idx"].max() * a.bin_size
+    inner = S["gap_before"] > a.censor_gap
+    lead = S["first_of_chr"] & (S["start"] > a.censor_gap)
+    tail_gap = S["chr"].map(chrom_end_bp) - S["end"]
+    trail = S["last_of_chr"] & (tail_gap > a.censor_gap)
+    gaps = pd.concat([pd.DataFrame({"chr": S.loc[inner, "chr"], "gs": prev_end_all[inner], "ge": S.loc[inner, "start"]}),
+                      pd.DataFrame({"chr": S.loc[lead, "chr"], "gs": 0.0, "ge": S.loc[lead, "start"]}),
+                      pd.DataFrame({"chr": S.loc[trail, "chr"], "gs": S.loc[trail, "end"],
+                                    "ge": S.loc[trail, "chr"].map(chrom_end_bp)})], ignore_index=True)
+    gaps = gaps[gaps["chr"].isin(chrom_end_bp.index)]
+    log(f"--probed_arms: probe-free stretches > {a.censor_gap:g} bp: {int(inner.sum())} between segments, "
+        f"{int(lead.sum())} before the first, {int(trail.sum())} after the last segment of a patient x chromosome")
+    for c, g in gaps.groupby("chr"):
+        iv = g[["gs", "ge"]].to_numpy(float)
+        iv = iv[np.argsort(iv[:, 0])]
+        merged = [list(iv[0])]
+        for s0, e0 in iv[1:]:                          # union of overlapping gaps (different patients)
+            if s0 <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e0)
+            else:
+                merged.append([s0, e0])
+        m = np.array(merged)
+        UNPROBED[c] = (m[:, 0], m[:, 1], np.concatenate([[0.0], np.cumsum(m[:, 1] - m[:, 0])]))
+
+
+def unprobed_upto(chr_arr, x):
+    """Unprobed bp in [0, x) on each row's chromosome (0 without --probed_arms or without gaps)."""
+    res = np.zeros(len(x))
+    for c in np.unique(chr_arr):
+        if c not in UNPROBED:
+            continue
+        k = chr_arr == c
+        s, e, cum = UNPROBED[c]
+        xk = x[k]
+        n_full = np.searchsorted(e, xk, "right")      # intervals ending at or before x
+        part = np.where(n_full < len(s), np.clip(xk - s[np.minimum(n_full, len(s) - 1)], 0, None), 0)
+        res[k] = cum[n_full] + part
+    return res
+
+
+def probed_len(chr_arr, lo, hi):
+    """Probed bp of [lo, hi) (0 if hi <= lo): length minus unprobed bp (= length without --probed_arms)."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    hi = np.maximum(hi, lo)
+    return (hi - lo) - (unprobed_upto(chr_arr, hi) - unprobed_upto(chr_arr, lo))
+
+
+def scale_of(chr_arr, st, en, cs, ce, cend):
+    """focal / arm / chromosome by the --whole_frac rule, on probed bp (plain bp without --probed_arms)."""
+    zero = np.zeros(len(st))
+    cov_chr = (probed_len(chr_arr, np.maximum(st, 0), np.minimum(en, cend))
+               / np.clip(probed_len(chr_arr, zero, cend), 1, None))
+    cov_p = probed_len(chr_arr, st, np.minimum(en, cs)) / np.clip(probed_len(chr_arr, zero, cs), 1, None)
+    cov_q = (probed_len(chr_arr, np.maximum(st, ce), np.minimum(en, cend))
+             / np.clip(probed_len(chr_arr, ce, cend), 1, None))
+    return np.where(cov_chr >= a.whole_frac, "chromosome",
+                    np.where((cov_p >= a.whole_frac) | (cov_q >= a.whole_frac), "arm", "focal"))
+
+
 altered = (S["n_probes"] > a.min_probes) & (S["seg_mean"].abs() > a.min_abs_seg_mean)
 # NOTE (11/12/2026): length weights need end > start. Checked on ALTERED segments only: BRCA_female.bed has 12
 # zero-length segments (start == end, 1-2 probes) that never pass the probe filter and are harmless.
@@ -288,6 +380,18 @@ cover_p = np.clip(np.minimum(en, cs) - st, 0, None) / cs
 cover_q = np.clip(np.minimum(en, cend) - np.maximum(st, ce), 0, None) / np.clip(cend - ce, 1, None)
 scale = np.where(cover_chr >= a.whole_frac, "chromosome",
                  np.where((cover_p >= a.whole_frac) | (cover_q >= a.whole_frac), "arm", "focal"))
+if a.probed_arms:   # NOTE (13/12/2026): same rule on probed bp; log what changes and the unprobed bp per arm
+    scale_bp = scale
+    scale = scale_of(seg_chr, st, en, cs, ce, cend)
+    log(f"--probed_arms: altered segments by scale, plain bp {pd.Series(scale_bp[altered.to_numpy()]).value_counts().to_dict()}"
+        f" -> probed bp {pd.Series(scale[altered.to_numpy()]).value_counts().to_dict()}")
+    for c in [c for c in chrom_end.index if c in CEN.index]:
+        one = np.array([c])
+        p_un = unprobed_upto(one, np.array([CEN.loc[c, "cs"]]))[0]
+        q_un = (unprobed_upto(one, np.array([float(chrom_end[c])])) - unprobed_upto(one, np.array([CEN.loc[c, "ce"]])))[0]
+        log(f"  chr{c}: unprobed p {p_un / 1e6:.1f} of {CEN.loc[c, 'cs'] / 1e6:.1f} Mb, q {q_un / 1e6:.1f} of "
+            f"{(chrom_end[c] - CEN.loc[c, 'ce']) / 1e6:.1f} Mb; stretches "
+            + ", ".join(f"{s0 / 1e6:.1f}-{e0 / 1e6:.1f}" for s0, e0 in zip(*UNPROBED.get(c, ([], [], []))[:2])))
 scale = np.where(np.isnan(cend), "outside_dataset", scale)
 S["scale"] = scale
 log(f"segments: {len(S)} in {n_patients} patients; altered {int(altered.sum())}; altered by scale "
@@ -308,7 +412,12 @@ if a.merge_gap > 0:
     A["event"] = (prev_end.isna() | ((A["start"] - prev_end) > a.merge_gap)).cumsum()
     BS = A.groupby("event").agg(sample=("sample", "first"), chr=("chr", "first"), seg_mean=("type", "first"),
                                 start=("start", "min"), end=("end", "max"), n_segments=("start", "size"),
-                                first_of_chr=("first_of_chr", "any"), last_of_chr=("last_of_chr", "any")).reset_index(drop=True)
+                                first_of_chr=("first_of_chr", "any"), last_of_chr=("last_of_chr", "any"),
+                                censor_start=("censor_start", "first")).reset_index(drop=True)
+    # NOTE (13/12/2026): the event START is the start of its first segment (A sorted by start) -> censor_start 'first';
+    # its END is the end of the segment with the largest end -> censor_end of that segment
+    end_row = A.loc[A.groupby("event")["end"].idxmax(), ["event", "censor_end"]].set_index("event")["censor_end"]
+    BS["censor_end"] = end_row.sort_index().to_numpy()
     cs_e = BS["chr"].map(CEN["cs"]).to_numpy(float)
     ce_e = BS["chr"].map(CEN["ce"]).to_numpy(float)
     cend_e = BS["chr"].map(chrom_end).to_numpy(float)
@@ -318,6 +427,8 @@ if a.merge_gap > 0:
     cov_q_e = np.clip(np.minimum(en_e, cend_e) - np.maximum(st_e, ce_e), 0, None) / np.clip(cend_e - ce_e, 1, None)
     BS["scale"] = np.where(cov_chr_e >= a.whole_frac, "chromosome",
                            np.where((cov_p_e >= a.whole_frac) | (cov_q_e >= a.whole_frac), "arm", "focal"))
+    if a.probed_arms:   # NOTE (13/12/2026): events classified on probed bp too
+        BS["scale"] = scale_of(BS["chr"].to_numpy(), st_e, en_e, cs_e, ce_e, cend_e)
     use_src = BS["scale"] == "focal"
     unit = "events"
     log(f"--merge_gap {a.merge_gap:g}: {len(A)} altered segments -> {len(BS)} events ({int((BS['n_segments'] > 1).sum())} "
@@ -353,8 +464,14 @@ if a.drop_driver_segments:
             f"{G0['gene'].nunique()} IntOGen {a.cohort} drivers {int((use_src & t_mask & touch).sum())} -> removed; "
             f"kept {int((use_bp & t_mask).sum())}")
 bp_rows = []
-for side, skip_col in (("start", "first_of_chr"), ("end", "last_of_chr")):
-    m = use_bp & ~BS[skip_col]
+for side, skip_col, censor_col in (("start", "first_of_chr", "censor_start"), ("end", "last_of_chr", "censor_end")):
+    # NOTE (13/12/2026): ends next to a probe-free gap (--censor_gap) are skipped like chromosome ends
+    censored = use_bp & ~BS[skip_col] & BS[censor_col].astype(bool)
+    if a.censor_gap > 0:
+        for t_name, t_mask in (("gain", BS["seg_mean"] > 0), ("loss", BS["seg_mean"] < 0)):
+            log(f"  --censor_gap {a.censor_gap:g}: {t_name} {side}s of focal {unit} (not chromosome ends) "
+                f"{int((use_bp & ~BS[skip_col] & t_mask).sum())}, censored {int((censored & t_mask).sum())} -> skipped")
+    m = use_bp & ~BS[skip_col] & ~censored
     seg_len_mb = (BS.loc[m, "end"] - BS.loc[m, "start"]) / 1e6
     w_bp = np.minimum(1.0, 1.0 / seg_len_mb) if a.length_weight == "inverse" else np.ones(int(m.sum()))
     bp_rows.append(pd.DataFrame({"sample": BS.loc[m, "sample"], "chr": BS.loc[m, "chr"], "pos": BS.loc[m, side],
