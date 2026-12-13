@@ -118,6 +118,13 @@ NOTE (13/12/2026, Gab: "clean target first: censored edges, gap rule and probed 
     chromosome arm are logged. Applied to the chromosome-level rule as well as the arm rule (same reason).
   Why not the union of segment coverage (proposed first): GDC segments can SPAN probe-free regions (e.g. one BRCA
   segment chr1:113.6-161.9 Mb crosses the centromere and 1q12), so coverage marks heterochromatin as probed.
+NOTE (13/12/2026, Gab: "add the union-based censoring"): --censor_union (needs --probed_arms). The per-patient gap rule
+  missed long events at the edges of unprobed stretches (unweighted run: 9_685, 19_239 still on top), probably because
+  some patients have probes inside a stretch, so their own gap is < --censor_gap. With --censor_union an event START is
+  also censored if an unprobed stretch of the union contains it or ends at most --censor_union_dist bp before it, and an
+  END if a stretch contains it or starts at most --censor_union_dist bp after it (default: one bin). Only the side facing
+  the stretch counts: an event that starts just before a stretch and continues across it keeps its start. Counts
+  censored by each rule are logged.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -172,6 +179,9 @@ p.add_argument("--censor_gap", type=float, default=0,
                help="segment ends next to a probe-free gap > this (bp) are censored, not breakpoints (NOTE 13/12/2026)")
 p.add_argument("--probed_arms", action="store_true",
                help="arm / chromosome rule on probed bp (unprobed = gaps > --censor_gap; NOTE 13/12/2026)")
+p.add_argument("--censor_union", action="store_true",
+               help="also censor ends facing an unprobed stretch of the union (needs --probed_arms; NOTE 13/12/2026)")
+p.add_argument("--censor_union_dist", type=float, default=None, help="bp; default = --bin_size")
 p.add_argument("--drop_driver_segments", action="store_true",
                help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
@@ -282,6 +292,8 @@ grp = S.groupby(["sample", "chr"])
 S["first_of_chr"] = grp.cumcount() == 0
 S["last_of_chr"] = grp.cumcount(ascending=False) == 0
 # NOTE (13/12/2026): censored ends (--censor_gap) and unprobed regions (--probed_arms), from ALL segments of a patient
+if a.censor_union and not a.probed_arms:   # NOTE (13/12/2026)
+    sys.exit("ERROR: --censor_union needs --probed_arms (it uses the union of unprobed stretches)")
 if a.probed_arms and a.censor_gap <= 0:
     sys.exit("ERROR: --probed_arms needs --censor_gap > 0 (unprobed regions are the gaps > --censor_gap)")
 # furthest end of the patient's previous segments (running max: robust to overlapping or nested segments)
@@ -437,6 +449,29 @@ if a.merge_gap > 0:
 else:
     BS, use_src, unit = S, use, "segments"
 use_bp = use_src.copy()
+# NOTE (13/12/2026): --censor_union: ends facing an unprobed stretch of the union are censored too (see header)
+if a.censor_union:
+    dist_u = a.bin_size if a.censor_union_dist is None else a.censor_union_dist
+    st_u, en_u, ch_u = BS["start"].to_numpy(float), BS["end"].to_numpy(float), BS["chr"].to_numpy()
+    cs_union, ce_union = np.zeros(len(BS), bool), np.zeros(len(BS), bool)
+    for c in np.unique(ch_u):
+        if c not in UNPROBED:
+            continue
+        k_rows = ch_u == c
+        s_un, e_un = UNPROBED[c][0], UNPROBED[c][1]          # merged, sorted, non-overlapping stretches
+        # start: the last stretch starting at or before it must end at or after start - dist
+        k = np.searchsorted(s_un, st_u[k_rows], "right") - 1
+        cs_union[k_rows] = (k >= 0) & (e_un[np.maximum(k, 0)] >= st_u[k_rows] - dist_u)
+        # end: the last stretch starting at or before end + dist must end at or after the end
+        k = np.searchsorted(s_un, en_u[k_rows] + dist_u, "right") - 1
+        ce_union[k_rows] = (k >= 0) & (e_un[np.maximum(k, 0)] >= en_u[k_rows])
+    for side, col, new in (("start", "censor_start", cs_union), ("end", "censor_end", ce_union)):
+        before = BS[col].astype(bool).to_numpy()
+        focal = use_bp.to_numpy()
+        log(f"--censor_union (dist {dist_u:g} bp): focal {unit} {side}s censored by the per-patient gap "
+            f"{int((before & focal).sum())}, by the union {int((new & focal).sum())}, added by the union "
+            f"{int((new & ~before & focal).sum())}")
+        BS[col] = before | new
 if a.drop_driver_segments:
     # NOTE (11/12/2026): whole focal segments touching an IntOGen driver are removed from the breakpoint counts
     I0 = pd.read_csv(f"{R0}/resources/IntOGen/IntOGen-Drivers-20240920/Compendium_Cancer_Genes.tsv", sep="\t",
