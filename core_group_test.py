@@ -130,6 +130,13 @@ NOTE (14/12/2026, Gab: "use the merged events in the generator"): with --merge_g
   touching IntOGen drivers are KEPT in step 2 (--drop_driver_segments only removes them from the breakpoint counts).
   With --merge_gap 0 step 2 is unchanged (segments). Agreed generator rules (Gab 14/12): P(start) proportional to
   b(start) x b(end); genome-wide placement; focal events only.
+NOTE (14/12/2026, Gab: "re-place terminal events as terminal"): --terminal_anchor. The first frequency null had no
+  relation with the observed (Spearman ~0): events touching a chromosome end (TERMINAL: the patient's first or last
+  segment on the chromosome is part of the event) are ~50% of the covered bp, but were re-placed anywhere, which gives
+  an arch (low coverage at every chromosome end). With --terminal_anchor, INTERSTITIAL events keep P ~ b(start) x
+  b(end); TERMINAL events are re-placed at a chromosome end - any chromosome, p or q end, anchored at the first / last
+  PROBED bin (acrocentric p arms have no probes) - keeping their length, with P ~ b(internal end) only (the telomeric
+  side is not a breakpoint, as in the breakpoint background, which skips chromosome ends). Counts per kind are logged.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -187,6 +194,8 @@ p.add_argument("--probed_arms", action="store_true",
 p.add_argument("--censor_union", action="store_true",
                help="also censor ends facing an unprobed stretch of the union (needs --probed_arms; NOTE 13/12/2026)")
 p.add_argument("--censor_union_dist", type=float, default=None, help="bp; default = --bin_size")
+p.add_argument("--terminal_anchor", action="store_true",
+               help="step 2: re-place terminal events at chromosome ends, weighted by their internal end (NOTE 14/12/2026)")
 p.add_argument("--drop_driver_segments", action="store_true",
                help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
@@ -820,6 +829,22 @@ if a.step2_null is not None:
         np.add.at(diff, e["g0"].to_numpy(), 1); np.add.at(diff, e["g1"].to_numpy() + 1, -1)
         OBS[l] = np.cumsum(diff)[:NG]
     probe_g = np.zeros(NG); probe_g[d_to_g] = D["probe_density"].to_numpy()
+    # NOTE (14/12/2026): --terminal_anchor: event kind and the probed chromosome ends (anchors) in grid coordinates
+    ev["terminal"] = (ev["first_of_chr"].astype(bool) | ev["last_of_chr"].astype(bool)) if a.terminal_anchor else False
+    if a.terminal_anchor:
+        for l in ["cna_gain", "cna_loss"]:
+            e = ev[ev["layer"] == l]
+            log(f"  --terminal_anchor {l}: interstitial {int((~e['terminal']).sum())} events ({e.loc[~e['terminal'], 'L'].sum()} "
+                f"bins covered), terminal {int(e['terminal'].sum())} ({e.loc[e['terminal'], 'L'].sum()} bins covered; "
+                f"{int((e['first_of_chr'].astype(bool) & e['last_of_chr'].astype(bool)).sum())} touch both ends)")
+        PA, QA, CSG, CEG = [], [], [], []      # first / last probed bin, first / last bin of each chromosome
+        for ch in CHROMS:
+            k = np.where(grid_chr == ch)[0]
+            kp = k[probe_g[k] > 0]
+            if len(kp) == 0:
+                continue
+            PA.append(kp[0]); QA.append(kp[-1]); CSG.append(k[0]); CEG.append(k[-1])
+        PA, QA, CSG, CEG = map(np.array, (PA, QA, CSG, CEG))
     NULLS = {"exposure_only": [], "null": list(a.step2_null), "all": list(MODEL_FEATS)}
     with Pool(min(a.workers, 6)) as pool:
         ETA = pool.map(step2_job, [(nm, fs, l) for nm, fs in NULLS.items() for l in ["cna_gain", "cna_loss"]])
@@ -832,7 +857,7 @@ if a.step2_null is not None:
         b = np.nan_to_num(b)
         e = ev[ev["layer"] == l]
         expv = np.zeros(NG)
-        for L, n_L in e["L"].value_counts().items():
+        for L, n_L in e.loc[~e["terminal"].astype(bool), "L"].value_counts().items():   # interstitial (all without the flag)
             L = int(L)
             starts = np.arange(NG - L + 1)
             valid = starts + L - 1 <= chrom_end_g[starts]
@@ -845,6 +870,23 @@ if a.step2_null is not None:
             x = np.arange(NG)
             cover = cs[x + 1] - cs[np.maximum(x - L + 1, 0)]
             expv += n_L * cover / Z
+        # NOTE (14/12/2026): terminal events anchored at a probed chromosome end, weight = b(internal end)
+        for L, n_L in e.loc[e["terminal"].astype(bool), "L"].value_counts().items():
+            L = int(L)
+            p_ok = PA + L - 1 <= CEG
+            q_ok = QA - L + 1 >= CSG
+            wp = np.where(p_ok, b[np.minimum(PA + L - 1, NG - 1)], 0.0)
+            wq = np.where(q_ok, b[np.maximum(QA - L + 1, 0)], 0.0)
+            Z = wp.sum() + wq.sum()
+            if Z <= 0:
+                sys.exit(f"ERROR: no valid terminal placement for events of {L} bins ({nm}, {l})")
+            diff = np.zeros(NG + 1)
+            for k in range(len(PA)):
+                if wp[k] > 0:
+                    diff[PA[k]] += wp[k]; diff[PA[k] + L] -= wp[k]
+                if wq[k] > 0:
+                    diff[QA[k] - L + 1] += wq[k]; diff[QA[k] + 1] -= wq[k]
+            expv += n_L * np.cumsum(diff)[:NG] / Z
         if not np.isclose(expv.sum(), (e["L"]).sum()):
             sys.exit(f"ERROR: expected coverage {expv.sum():.1f} != total event length {e['L'].sum()} ({nm}, {l})")
         EXP[(nm, l)] = expv
