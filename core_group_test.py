@@ -150,6 +150,10 @@ NOTE (14/12/2026, Gab: "add the arm-level events and the patient-aware null") --
   Frequencies (patients with an event covering the bin, per layer): focal-only and all events (focal + arm +
   chromosome), observed and null (mean and SD over replicates). Outputs step2_patient_bins.tsv.gz and
   step2_patient_reps.npz (per-replicate counts, for the test, later).
+NOTE (14/12/2026, Gab: "keep arm events fixed for the focal null") --fix_large_events (with --patient_null): arm and
+  chromosome events are NOT re-placed: each stays at its observed position and occupies that patient's genome; only
+  focal events are re-placed around them. This is the focal null (arm events = background of focal events); without
+  the flag the run is the arm null (arm events re-placed). Fixed events may overlap each other as observed (merging).
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -211,6 +215,8 @@ p.add_argument("--terminal_anchor", action="store_true",
                help="step 2: re-place terminal events at chromosome ends, weighted by their internal end (NOTE 14/12/2026)")
 p.add_argument("--patient_null", type=int, default=0,
                help="step 2: replicates of the sampled patient-aware null with arm / chromosome events (NOTE 14/12/2026)")
+p.add_argument("--fix_large_events", action="store_true",
+               help="--patient_null: keep arm / chromosome events at their observed position (NOTE 14/12/2026)")
 p.add_argument("--drop_driver_segments", action="store_true",
                help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
@@ -223,6 +229,8 @@ p.add_argument("--seed", type=int, default=1)
 p.add_argument("--workers", type=int, default=30)
 p.add_argument("--out_dir", default=None)
 a = p.parse_args()
+if a.fix_large_events and a.patient_null <= 0:   # NOTE (14/12/2026)
+    sys.exit("ERROR: --fix_large_events needs --patient_null > 0 (it only changes the patient-aware null)")
 R0 = a.root
 out = a.out_dir or f"{R0}/analyses/v4/{a.cohort}/{a.bin_size}bp/core_group_test"
 os.makedirs(out, exist_ok=True)
@@ -814,12 +822,15 @@ def patient_null_job(job):
     n_fail = {"chromosome": 0, "arm": 0, "focal": 0}
     all_starts = np.arange(NG)
     for i in pat_ids:
-        kinds, layers, Ls, terms = PN_PAT[i]
+        kinds, layers, Ls, terms, obs_g0 = PN_PAT[i]
         for r in range(R):
             occ = np.zeros(NG, np.int32)
             cum = np.zeros(NG + 1, np.int64)
-            for kind, l, L, term in zip(kinds, layers, Ls, terms):
-                if kind in ("chromosome", "arm"):
+            for kind, l, L, term, og0 in zip(kinds, layers, Ls, terms, obs_g0):
+                fixed = a.fix_large_events and kind in ("chromosome", "arm")
+                if fixed:   # NOTE (14/12/2026): observed position kept; may overlap another fixed event (as observed)
+                    g0, g1 = int(og0), int(og0) + L - 1
+                elif kind in ("chromosome", "arm"):
                     S0, E0, W0 = (PN_CHR_S, PN_CHR_E, PN_CHR_W) if kind == "chromosome" else (PN_ARM_S, PN_ARM_E, PN_ARM_W)
                     w = W0 * ((cum[E0 + 1] - cum[S0]) == 0)
                     if w.sum() <= 0:
@@ -844,7 +855,7 @@ def patient_null_job(job):
                         if w.sum() <= 0:
                             n_fail["focal"] += 1; continue
                         g0 = int(np.searchsorted(np.cumsum(w), rng.random() * w.sum(), side="right")); g1 = g0 + L - 1
-                if occ[g0:g1 + 1].any():   # guard: the free-span test must make this impossible
+                if not fixed and occ[g0:g1 + 1].any():   # guard: the free-span test must make this impossible
                     raise RuntimeError(f"--patient_null: event placed on an occupied span ({kind}, {l}, bins {g0}-{g1})")
                 occ[g0:g1 + 1] = 1
                 cum[1:] = np.cumsum(occ)
@@ -1013,8 +1024,11 @@ if a.step2_null is not None:
         rank = {"chromosome": 0, "arm": 1, "focal": 2}
         ALL["rank"] = ALL["scale"].map(rank)
         ALL = ALL.sort_values(["sample", "rank", "L"], ascending=[True, True, False])
-        PN_PAT = [(g["scale"].tolist(), g["layer"].tolist(), g["L"].astype(int).tolist(), g["terminal"].astype(bool).tolist())
-                  for _, g in ALL.groupby("sample", sort=True)]
+        PN_PAT = [(g["scale"].tolist(), g["layer"].tolist(), g["L"].astype(int).tolist(), g["terminal"].astype(bool).tolist(),
+                   g["g0"].astype(int).tolist()) for _, g in ALL.groupby("sample", sort=True)]
+        if a.fix_large_events:
+            log(f"  --patient_null --fix_large_events: arm / chromosome events kept at their observed position; "
+                f"only focal events re-placed")
         chunks = np.array_split(np.arange(len(PN_PAT)), a.workers)
         log(f"  --patient_null: {len(PN_PAT)} patients, {len(ALL)} events, {a.patient_null} replicates, {a.workers} workers")
         with Pool(a.workers) as pool:
