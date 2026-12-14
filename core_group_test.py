@@ -125,6 +125,11 @@ NOTE (13/12/2026, Gab: "add the union-based censoring"): --censor_union (needs -
   END if a stretch contains it or starts at most --censor_union_dist bp after it (default: one bin). Only the side facing
   the stretch counts: an event that starts just before a stretch and continues across it keeps its start. Counts
   censored by each rule are logged.
+NOTE (14/12/2026, Gab: "use the merged events in the generator"): with --merge_gap > 0, step 2 observes and re-places
+  the MERGED focal events (the same units the breakpoint background is learned on), not the raw segments; events
+  touching IntOGen drivers are KEPT in step 2 (--drop_driver_segments only removes them from the breakpoint counts).
+  With --merge_gap 0 step 2 is unchanged (segments). Agreed generator rules (Gab 14/12): P(start) proportional to
+  b(start) x b(end); genome-wide placement; focal events only.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -793,7 +798,9 @@ if a.step2_null is not None:
         k = np.where(grid_chr == ch)[0]; chrom_end_g[k] = k[-1]
     NG = len(grid_chr)
     # focal events in grid coordinates
-    ev = S[use].copy()
+    # NOTE (14/12/2026): merged focal events (BS[use_src], drivers kept) instead of raw segments (S[use]); identical
+    # when --merge_gap 0 (BS = S, use_src = use)
+    ev = BS[use_src].copy()
     ev["layer"] = np.where(ev["seg_mean"] > 0, "cna_gain", "cna_loss")
     ev = ev[ev["chr"].isin(CHROMS)]
     ev["g0"] = [gpos.get((c, int(i)), -1) for c, i in zip(ev["chr"], ev["start"] // a.bin_size + 1)]
