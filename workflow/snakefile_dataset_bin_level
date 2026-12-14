@@ -1,5 +1,6 @@
 import pandas
 import os
+import sys  # NOTE (2026-12-14): for the epigenome_averaging_methods fallback note on stderr
 from snakefile_helpers.helpers_dataset import * 
 
 def _single(values, label):
@@ -27,7 +28,9 @@ def get_epigenome_ids(wildcards, tissue_type_Roadmap):
     mapping_file = checkpoints.get_mapping_EID_tt.get(**wildcards).output[0]
     mapping = pandas.read_csv(mapping_file, sep = "\t", header = 0)
     
-    tissue_type = [tissue_type_Roadmap] if tissue_type_Roadmap != "anyTissue" else mapping.tissue_type.tolist()
+    # NOTE (2026-12-14): "anyTissueW" selects all tissues like "anyTissue"; the only difference is the per-tissue
+    # weighting (each tissue weighs 1/T, split equally among its epigenomes), applied later in aggregate_epigenomes.
+    tissue_type = [tissue_type_Roadmap] if tissue_type_Roadmap not in ("anyTissue", "anyTissueW") else mapping.tissue_type.tolist()
     sample_type = config["sample_types"] if config["sample_types"][0] != "anySample" else mapping.sample_type.tolist()
     
     epigenome_ids = mapping[((mapping.tissue_type.isin(tissue_type)) & (mapping.sample_type.isin(sample_type)))]["epigenome_id"].tolist()
@@ -301,6 +304,9 @@ steps = config["steps"]
 
 sample_types = config["sample_types"]
 file_formats = config["file_formats"]
+# NOTE (2026-12-14): how Roadmap epigenomes are averaged: "weighted" (with anyTissue each tissue weighs 1/T, split
+# equally among its epigenomes; single tissue -> plain mean) or "mean" (plain mean over epigenomes)
+epigenome_averaging_methods = config["epigenome_averaging_methods"]
 
 tumor_types = config["tumor_types"]
 genders = config["genders"]
@@ -441,6 +447,7 @@ gencode_version = _single(gencode_versions, "gencode_versions")
 if assembly_code == "hg19":
     gencode_version = f"{gencode_version}lift37"
 sample_type = _single(sample_types, "sample types")
+epigenome_averaging_method = _single(epigenome_averaging_methods, "epigenome_averaging_methods")
 file_format = _single(file_formats, "file formats")
 
 window_mode = _single(window_modes, "window_modes")
@@ -489,6 +496,20 @@ num_cores_R = _single(num_cores_Rs, "num_cores_Rs")
 #####
 
 tissue_type_Roadmap, tumor_type_IntOGen, cohort_IntOGen, oncotree_code_DepMap, COSMIC_parameters, tumor_type_GDC, cohort_GDC, GTEx_cohort = map_tt_acronym(mapping_file_tt_location, tumor_type, "TCGA")
+
+# NOTE (2026-12-14): the averaging of Roadmap epigenomes is chosen in the config (epigenome_averaging_methods), not in
+# the mapping table. "weighted" + anyTissue -> each tissue gets the same fixed weight (1/T), and the Roadmap tissue
+# becomes "anyTissueW" in every file name, so weighted and plain-mean (anyTissue) outputs never overwrite each other.
+# "weighted" + a single tissue -> falls back to the plain mean (identical numbers). "mean" -> plain mean.
+# Other features are untouched.
+if epigenome_averaging_method not in ("weighted", "mean"):
+    raise ValueError(f"ERROR, epigenome_averaging_methods = '{epigenome_averaging_method}' in the config: use 'weighted' or 'mean'")
+if epigenome_averaging_method == "weighted":
+    if tissue_type_Roadmap == "anyTissue":
+        tissue_type_Roadmap = "anyTissueW"
+    else:
+        print(f"NOTE: epigenome_averaging_methods = weighted with a single Roadmap tissue ({tissue_type_Roadmap}): "
+              f"falling back to the plain mean (same numbers).", file=sys.stderr)
 gender_COSMIC, gender_DepMap, gender_GDC = map_gender(mapping_file_gender_location, gender)
 
 SRA_ids_repliseq = get_SRA_ids(selected_samples_file_repliseq)

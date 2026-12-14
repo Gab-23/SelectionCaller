@@ -465,12 +465,11 @@ if a.censor_union:
         # end: the last stretch starting at or before end + dist must end at or after the end
         k = np.searchsorted(s_un, en_u[k_rows] + dist_u, "right") - 1
         ce_union[k_rows] = (k >= 0) & (e_un[np.maximum(k, 0)] >= en_u[k_rows])
-    for side, col, new in (("start", "censor_start", cs_union), ("end", "censor_end", ce_union)):
+    # NOTE (13/12/2026): the counts are logged in the breakpoint loop below, on the ends that would otherwise become
+    # breakpoints (after the driver filter, chromosome ends excluded); the first version logged here and overcounted
+    for col, new in (("censor_start", cs_union), ("censor_end", ce_union)):
         before = BS[col].astype(bool).to_numpy()
-        focal = use_bp.to_numpy()
-        log(f"--censor_union (dist {dist_u:g} bp): focal {unit} {side}s censored by the per-patient gap "
-            f"{int((before & focal).sum())}, by the union {int((new & focal).sum())}, added by the union "
-            f"{int((new & ~before & focal).sum())}")
+        BS[f"{col}_union_only"] = new & ~before
         BS[col] = before | new
 if a.drop_driver_segments:
     # NOTE (11/12/2026): whole focal segments touching an IntOGen driver are removed from the breakpoint counts
@@ -504,8 +503,11 @@ for side, skip_col, censor_col in (("start", "first_of_chr", "censor_start"), ("
     censored = use_bp & ~BS[skip_col] & BS[censor_col].astype(bool)
     if a.censor_gap > 0:
         for t_name, t_mask in (("gain", BS["seg_mean"] > 0), ("loss", BS["seg_mean"] < 0)):
+            union_only = (f", of which by --censor_union only {int((censored & t_mask & BS[f'{censor_col}_union_only']).sum())}"
+                          if a.censor_union else "")
             log(f"  --censor_gap {a.censor_gap:g}: {t_name} {side}s of focal {unit} (not chromosome ends) "
-                f"{int((use_bp & ~BS[skip_col] & t_mask).sum())}, censored {int((censored & t_mask).sum())} -> skipped")
+                f"{int((use_bp & ~BS[skip_col] & t_mask).sum())}, censored {int((censored & t_mask).sum())}"
+                f"{union_only} -> skipped")
     m = use_bp & ~BS[skip_col] & ~censored
     seg_len_mb = (BS.loc[m, "end"] - BS.loc[m, "start"]) / 1e6
     w_bp = np.minimum(1.0, 1.0 / seg_len_mb) if a.length_weight == "inverse" else np.ones(int(m.sum()))

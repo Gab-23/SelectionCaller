@@ -76,6 +76,13 @@ genders:
   - F
 sample_types:
  - PrimaryCulture
+
+# NOTE (2026-12-14): averaging of Roadmap epigenomes. "weighted": with tissue_type_Roadmap = anyTissue
+# (config/mapping_tissue_tumor_type) each tissue gets the same fixed weight 1/T, split equally among its epigenomes,
+# and file/dataset names carry anyTissueW; with a single tissue (e.g. BREAST) it falls back to the plain mean.
+# "mean": plain mean over epigenomes.
+epigenome_averaging_methods:
+ - mean
 file_formats:
  - mnemonics
 essentiality_cutoffs:
