@@ -40,6 +40,13 @@ if _not_tissue_dependent:
     raise ValueError(f"dataset_excluded_inputs: {sorted(_not_tissue_dependent)} are not tissue-dependent and cannot be excluded; "
                      f"only these can: {TISSUE_DEPENDENT_INPUT_NAMES}")
 
+# NOTE (2026-12-14): with a custom backbone (window_mode "custom") Repli-seq, Hi-C and DARs are read from data/custom_mapped/
+# (bin values copied onto the regions by map_bins_to_custom_regions), not computed on the regions themselves.
+def custom_mapped_input(path):
+    if WINDOW_MODE_IS_CUSTOM:
+        return path.replace("data/", "data/custom_mapped/", 1)
+    return path
+
 def opt_input(name, path):
     """Percorso dell'input, oppure [] (nessun file richiesto) se l'input e' escluso da config."""
     return [] if name in DATASET_EXCLUDED_INPUTS else path
@@ -56,7 +63,7 @@ rule combine_dataset:
         path_boxplots_0s_non0s_chromstates="results/plots/dataset/boxplots_0s_non0s_chromstates/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{cov_thr}_{smoothing_size}_{repliseq_cell_line}_{hic_cell_line}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}_{gender_COSMIC}_{COSMIC_parameters}_{oncotree_code_DepMap}_{gender_DepMap}_{essentiality_cutoff}_{num_assays_cutoff}_v{gencode_version}_{tissue_type_Roadmap}_{sample_type}_{liftover_str}_{file_format}_{tumor_type_IntOGen}_{haplo_thr}_{GTEx_cohort}_{GTEx_release}.pdf",
         path_bool_multicollinearity="results/dataset/multicollinearity/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{cov_thr}_{smoothing_size}_{repliseq_cell_line}_{hic_cell_line}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}_{gender_COSMIC}_{COSMIC_parameters}_{oncotree_code_DepMap}_{gender_DepMap}_{essentiality_cutoff}_{num_assays_cutoff}_v{gencode_version}_{tissue_type_Roadmap}_{sample_type}_{liftover_str}_{file_format}_{tumor_type_IntOGen}_{haplo_thr}_{GTEx_cohort}_{GTEx_release}"
     input:
-        path_DARs=opt_input("DARs", "data/atacseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}"),
+        path_DARs=opt_input("DARs", custom_mapped_input("data/atacseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}")),
         path_centromeres=opt_input("centromeres", dist_input("centromeres", "data/distances/centromeres/{assembly_code}_{window_mode}_{window_size}_{step}")),
         path_telomeres=opt_input("telomeres", dist_input("telomeres", "data/distances/telomeres/{assembly_code}_{window_mode}_{window_size}_{step}")),
         path_coding_mutations=opt_input("coding_mutations", "data/num_overlaps/mutations/coding/{assembly_code}_{window_mode}_{window_size}_{step}_{gender_COSMIC}_{COSMIC_parameters}"),
@@ -94,7 +101,7 @@ rule combine_dataset:
         path_dist_rRNA=opt_input("dist_rRNA", dist_input("rRNA", "data/distances/rRNA/{assembly_code}_{window_mode}_{window_size}_{step}_v{gencode_version}")),
         path_TSG=opt_input("TSG", dist_input("TSG", "data/distances/TSG/{assembly_code}_{window_mode}_{window_size}_{step}_v{gencode_version}_{tumor_type_IntOGen}")),
         path_OG=opt_input("OG", dist_input("OG", "data/distances/OG/{assembly_code}_{window_mode}_{window_size}_{step}_v{gencode_version}_{tumor_type_IntOGen}")),
-        path_repliseq=opt_input("repliseq", "data/repliseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{cov_thr}_{smoothing_size}_{repliseq_cell_line}"),
+        path_repliseq=opt_input("repliseq", custom_mapped_input("data/repliseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{cov_thr}_{smoothing_size}_{repliseq_cell_line}")),
         # NOTE (fix): added _v{gencode_version} - ohnologs/paralogs outputs were re-activated in
         # Phase 7 WITH this wildcard in their filename (their result genuinely depends on which
         # GENCODE version annotated the backbone), so this reference needed updating to match.
@@ -109,7 +116,7 @@ rule combine_dataset:
         # confirmed Hi-C (and RepliSeq, before Phase 10) belongs in this feature matrix. No new
         # wildcards needed: Hi-C's own output only depends on assembly_code/mapq_thr/
         # window_mode/window_size/step, all of which this rule already has.
-        path_hic=opt_input("hic", "data/hic/{assembly_code}_{mapq_thr}_{window_mode}_{window_size}_{step}_{hic_cell_line}.eigen"),
+        path_hic=opt_input("hic", custom_mapped_input("data/hic/{assembly_code}_{mapq_thr}_{window_mode}_{window_size}_{step}_{hic_cell_line}.eigen")),
         # Complex density / n. complex partners / n. PPIs in trans (CORUM + Interactome INSIDER)
         # and tissue-relative normal expression (GTEx) of the bin's genes and interactors.
         # GTEx_cohort and GTEx_release are appended to the dataset name (naming convention:

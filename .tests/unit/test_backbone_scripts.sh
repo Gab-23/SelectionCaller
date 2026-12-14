@@ -86,6 +86,53 @@ Rscript workflow/scripts/process_dist_to_genes.R \
     --output_dist_miRNA="$TMP/out_m" --output_dist_rRNA="$TMP/out_r"
 check "-1 converted to NA" "$(tail -1 "$TMP/out_pc" | cut -f2)" "NA"
 
+# NOTE (2026-12-14): custom backbone (window_mode custom) and mapping of bin-level values onto its regions
+echo "=== 7) get_backbone_file.R (custom mode) ==="
+printf "chr1\t1000\nchr2\t800\n" > "$TMP/chrom.sizes"
+printf "chr1\t10\t11\t1_1\nchr1\t195\t205\t1_2\nchr1\t198\t203\t1_3\nchr2\t5\t9\t2_1\nchrY\t5\t9\tY_1\n" > "$TMP/custom.bed"
+Rscript workflow/scripts/get_backbone_file.R \
+    --input_path_chrom_sizes="$TMP/chrom.sizes" --input_path_mask=config/non_existing_file \
+    --output_path_full="$TMP/custom_full.bed" --output_path_mask="$TMP/custom_mask.bed" \
+    --window_mode=custom --window_size=0 --step=0 --input_path_custom_backbone="$TMP/custom.bed" 2> "$TMP/custom.log"
+check "chrY region removed, 4 regions kept" "$(wc -l < "$TMP/custom_full.bed")" "4"
+check "coordinates and binIDs copied as given" "$(head -2 "$TMP/custom_full.bed")" "$(printf 'chr1\t10\t11\t1_1\nchr1\t195\t205\t1_2')"
+check "mask identical to full" "$(cmp -s "$TMP/custom_full.bed" "$TMP/custom_mask.bed" && echo same)" "same"
+check "removal and overlap counted in the log" "$(grep -c 'chrY=1\|1 overlap a previous region' "$TMP/custom.log")" "2"
+
+custom_must_fail() {
+    local desc="$1"; local bed="$2"
+    printf "$bed" > "$TMP/bad.bed"
+    if Rscript workflow/scripts/get_backbone_file.R --input_path_chrom_sizes="$TMP/chrom.sizes" \
+        --input_path_mask=config/non_existing_file --output_path_full="$TMP/bad_full.bed" --output_path_mask="$TMP/bad_mask.bed" \
+        --window_mode=custom --window_size=0 --step=0 --input_path_custom_backbone="$TMP/bad.bed" 2> /dev/null; then
+        check "$desc" "no error" "error"
+    else
+        check "$desc" "error" "error"
+    fi
+}
+custom_must_fail "duplicated coordinates refused" "chr1\t10\t11\t1_1\nchr1\t10\t11\t1_2\n"
+custom_must_fail "duplicated binID refused" "chr1\t10\t11\t1_1\nchr1\t20\t21\t1_1\n"
+custom_must_fail "binID not matching chr refused" "chr1\t10\t11\t2_1\n"
+custom_must_fail "header line refused" "chr\tstart\tend\tbinID\nchr1\t10\t11\t1_1\n"
+custom_must_fail "region beyond chromosome end refused" "chr1\t990\t1010\t1_1\n"
+custom_must_fail "end <= start refused" "chr1\t10\t10\t1_1\n"
+
+echo "=== 8) map_bins_to_custom_regions.R (bp-weighted mean of overlapping bins) ==="
+# bins of 100 bp on chr1 (0-100, 100-200, 200-300), bin 1_3 has NA in the second column
+printf "chr1\t0\t100\t1_1\nchr1\t100\t200\t1_2\nchr1\t200\t300\t1_3\nchr2\t0\t100\t2_1\n" > "$TMP/bins.bed"
+printf "binID\tval\tval2\n1_1\t1\t10\n1_2\t2\t20\n1_3\t4\tNA\nNA\tNA\tNA\n" > "$TMP/bin_values.tsv"
+# regions: inside 1_1; 3 bp in 1_1 + 7 bp in 1_2; 5 bp in 1_2 + 5 bp in 1_3; on chr2 (bin 2_1 has no value)
+printf "chr1\t10\t11\t1_1\nchr1\t97\t107\t1_2\nchr1\t195\t205\t1_3\nchr2\t5\t9\t2_1\n" > "$TMP/regions.bed"
+Rscript workflow/scripts/map_bins_to_custom_regions.R --input_path_bin_values="$TMP/bin_values.tsv" \
+    --input_path_bin_backbone="$TMP/bins.bed" --input_path_custom_backbone="$TMP/regions.bed" \
+    --output_path="$TMP/mapped.tsv" 2> "$TMP/mapped.log"
+check "header kept" "$(head -1 "$TMP/mapped.tsv")" "$(printf 'binID\tval\tval2')"
+check "region inside one bin takes its value" "$(awk -F'\t' '$1=="1_1"{print $2, $3}' "$TMP/mapped.tsv")" "1 10"
+check "region over two bins: (3*1+7*2)/10 = 1.7, (3*10+7*20)/10 = 17" "$(awk -F'\t' '$1=="1_2"{print $2, $3}' "$TMP/mapped.tsv")" "1.7 17"
+check "NA bin left out of that column only: (5*2+5*4)/10 = 3, val2 = 20" "$(awk -F'\t' '$1=="1_3"{print $2, $3}' "$TMP/mapped.tsv")" "3 20"
+check "region without a bin carrying values -> NA" "$(awk -F'\t' '$1=="2_1"{print $2, $3}' "$TMP/mapped.tsv")" "NA NA"
+check "one output row per region, same order" "$(cut -f1 "$TMP/mapped.tsv" | tail -n +2 | tr '\n' ' ')" "1_1 1_2 1_3 2_1 "
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "ALL TESTS PASSED"

@@ -451,10 +451,45 @@ epigenome_averaging_method = _single(epigenome_averaging_methods, "epigenome_ave
 file_format = _single(file_formats, "file formats")
 
 window_mode = _single(window_modes, "window_modes")
-if window_mode not in ["sliding", "s", "binned", "b"]:
-    raise ValueError(f"ERROR, window_mode must be either 'binned' or 'sliding' [{window_mode}]")
+# NOTE (2026-12-14): window_mode "custom" = the backbone is a user-given BED of regions (not bins), read from
+# custom_backbone_path; window_size and step must then be 0 ("not applicable"), so the name prefix is {assembly}_custom_0_0.
+# Repli-seq, Hi-C and DARs need regular bins (smoothing, contact matrices, CNVkit targets): with a custom backbone they are
+# computed on the standard binned backbone of custom_backbone_feature_bin_size bp (default 20000, today's resolution;
+# existing outputs are reused) and copied onto the regions (rule map_bins_to_custom_regions, bp-weighted mean).
+# All other features (CNAs, mutations, GC, genes, distances, epigenomes, ...) are computed on the regions directly.
+# ATTENTION: custom_backbone_path and custom_backbone_feature_bin_size are config-only (NOT in the dataset name):
+# changing them overwrites a dataset with the same name.
+if window_mode not in ["sliding", "s", "binned", "b", "custom"]:
+    raise ValueError(f"ERROR, window_mode must be 'binned', 'sliding' or 'custom' [{window_mode}]")
 if window_mode == "binned" and any([step > 0 for step in steps]):
     raise ValueError(f"ERROR, steps ({steps}) cannot be > 0 when window_mode is {window_mode}")
+
+WINDOW_MODE_IS_CUSTOM = window_mode == "custom"
+CUSTOM_BACKBONE_PATH = None
+CUSTOM_FEATURE_BIN_SIZE = None
+if WINDOW_MODE_IS_CUSTOM:
+    if [int(w) for w in window_sizes] != [0] or [int(s) for s in steps] != [0]:
+        raise ValueError(f"ERROR, with window_mode 'custom' window_sizes and steps must both be [0] "
+                         f"(not applicable), got window_sizes={window_sizes}, steps={steps}")
+    if not config.get("custom_backbone_path", None):
+        raise ValueError("ERROR, window_mode is 'custom' but custom_backbone_path is missing from the config "
+                         "(give the BED of the regions as a one-element list)")
+    CUSTOM_BACKBONE_PATH = _single(config["custom_backbone_path"], "custom_backbone_path")
+    if not os.path.isfile(CUSTOM_BACKBONE_PATH):
+        raise FileNotFoundError(f"ERROR, custom_backbone_path '{CUSTOM_BACKBONE_PATH}' does not exist "
+                                f"(window_mode is 'custom': give the BED of the regions, see get_backbone_file.R)")
+    CUSTOM_FEATURE_BIN_SIZE = int(_single(config.get("custom_backbone_feature_bin_size", None) or [20000],
+                                          "custom_backbone_feature_bin_size"))
+    if CUSTOM_FEATURE_BIN_SIZE <= 0:
+        raise ValueError(f"ERROR, custom_backbone_feature_bin_size must be > 0 bp, got {CUSTOM_FEATURE_BIN_SIZE}")
+    print(f"NOTE: custom backbone {CUSTOM_BACKBONE_PATH}; Repli-seq / Hi-C / DARs computed on {CUSTOM_FEATURE_BIN_SIZE} bp bins "
+          f"and mapped onto the regions", file=sys.stderr)
+
+# Window used by the modules that need regular bins (Repli-seq, Hi-C, ATAC): the dataset's own window, or the standard
+# binned backbone when the dataset backbone is custom.
+bin_module_window_mode = "binned" if WINDOW_MODE_IS_CUSTOM else window_mode
+bin_module_window_sizes = [CUSTOM_FEATURE_BIN_SIZE] if WINDOW_MODE_IS_CUSTOM else window_sizes
+bin_module_steps = [0] if WINDOW_MODE_IS_CUSTOM else steps
 # NOTE (pulizia, trovata mentre uniformavo il punto 7): qui c'era una riassegnazione
 # ridondante `window_mode = window_modes[0]` dentro il ramo else - stesso identico valore
 # gia' assegnato sopra da _single(), non cambiava nulla (confermato: `step`, singolare, non
@@ -810,6 +845,7 @@ include: "rules/HiC/aggregate_hic_eigen.smk"
 include: "rules/dataset/explore_datatypes.smk"
 include: "rules/dataset/cap_distance_feature.smk"
 include: "rules/dataset/combine_dataset.smk"
+include: "rules/dataset/map_bins_to_custom_regions.smk"  # NOTE (2026-12-14): custom backbone, see config parsing
 #   combine_dataset.R and the rule have been fully reviewed, fixed (5 confirmed bugs, see
 #   README) and unit-tested with toy data covering every input/output. Both blockers
 #   (ATAC-seq DARs and RepliSeq) are now migrated as of Phase 11/10, so this is now active.
@@ -1034,7 +1070,8 @@ rule all:
         # NOTE (2026-12-14): not requested when "repliseq" is in dataset_excluded_inputs (config)
         (expand(
             "data/repliseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{cov_thr}_{smoothing_size}_{repliseq_cell_line}",
-            assembly_code=assembly_code, window_mode=window_mode, window_size=window_sizes, step=steps,
+            # NOTE (2026-12-14): bin_module_* = standard binned backbone when window_mode is custom (see config parsing)
+            assembly_code=assembly_code, window_mode=bin_module_window_mode, window_size=bin_module_window_sizes, step=bin_module_steps,
             mapq_thr=mapq_thr, cov_thr=cov_thr, smoothing_size=smoothing_size, repliseq_cell_line=repliseq_cell_line
         ) if not REPLISEQ_EXCLUDED else []),
 
@@ -1042,8 +1079,9 @@ rule all:
         # NOTE (2026-12-14): not requested when "hic" is in dataset_excluded_inputs (config)
         (expand(
             "data/hic/{assembly_code}_{mapq_thr}_{window_mode}_{window_size}_{step}_{hic_cell_line}.eigen",
-            assembly_code=assembly_code, mapq_thr=mapq_thr, window_mode=window_mode,
-            window_size=window_sizes, step=steps, hic_cell_line=hic_cell_line
+            # NOTE (2026-12-14): bin_module_* = standard binned backbone when window_mode is custom
+            assembly_code=assembly_code, mapq_thr=mapq_thr, window_mode=bin_module_window_mode,
+            window_size=bin_module_window_sizes, step=bin_module_steps, hic_cell_line=hic_cell_line
         ) if not HIC_EXCLUDED else []),
 
         # ---- Phase 11: ATAC-seq module (alignment through CNVkit-scaled counts, cohort
@@ -1054,7 +1092,8 @@ rule all:
             # corrisponde a nessun output di explore_cohort_atacseq; a 20 kb passava solo perche'
             # il file esisteva gia' da un run vecchio. Ora punta a un output reale della regola.
             "results/plots/atacseq/exploratory/samples_barplot/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{oncotree_code_DepMap}_{gender_DepMap}_{tumor_type_GDC}_{gender_GDC}_{gender_COSMIC}_{COSMIC_parameters}.pdf",
-            assembly_code=assembly_code, window_mode=window_mode, window_size=window_sizes, step=steps,
+            # NOTE (2026-12-14): bin_module_* = standard binned backbone when window_mode is custom
+            assembly_code=assembly_code, window_mode=bin_module_window_mode, window_size=bin_module_window_sizes, step=bin_module_steps,
             mapq_thr=mapq_thr, minSamples_atacseq=minSamples_atacseq, minCounts_atacseq=minCounts_atacseq,
             minCpm_atacseq=minCpm_atacseq, SVs=SVs,
             oncotree_code_DepMap=oncotree_code_DepMap, gender_DepMap=gender_DepMap,
@@ -1063,7 +1102,8 @@ rule all:
         ) if not ATAC_EXCLUDED else []),
         (expand(
             "data/atacseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}",
-            assembly_code=assembly_code, window_mode=window_mode, window_size=window_sizes, step=steps,
+            # NOTE (2026-12-14): bin_module_* = standard binned backbone when window_mode is custom
+            assembly_code=assembly_code, window_mode=bin_module_window_mode, window_size=bin_module_window_sizes, step=bin_module_steps,
             mapq_thr=mapq_thr, minSamples_atacseq=minSamples_atacseq, minCounts_atacseq=minCounts_atacseq,
             minCpm_atacseq=minCpm_atacseq, SVs=SVs, tumor_type_GDC=tumor_type_GDC, gender_GDC=gender_GDC,
             min_Num_Probes=min_Num_Probes, min_abs_Segment_Mean=min_abs_Segment_Means
