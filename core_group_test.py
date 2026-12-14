@@ -154,6 +154,10 @@ NOTE (14/12/2026, Gab: "keep arm events fixed for the focal null") --fix_large_e
   chromosome events are NOT re-placed: each stays at its observed position and occupies that patient's genome; only
   focal events are re-placed around them. This is the focal null (arm events = background of focal events); without
   the flag the run is the arm null (arm events re-placed). Fixed events may overlap each other as observed (merging).
+NOTE (14/12/2026, Gab: "rebuild the background with fragile sites"; modules enter only the layer where the forward
+  selection on the clean target kept them) --step2_null_gain_extra F ... / --step2_null_loss_extra F ...: predictors
+  added to the 'null' model of ONE layer only (e.g. eigen_5 for gains, num.overlapping.FGS for losses). Default none =
+  unchanged.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -220,6 +224,10 @@ p.add_argument("--fix_large_events", action="store_true",
 p.add_argument("--drop_driver_segments", action="store_true",
                help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
+p.add_argument("--step2_null_gain_extra", nargs="*", default=[],
+               help="extra predictors of the 'null' model for gains only (NOTE 14/12/2026)")
+p.add_argument("--step2_null_loss_extra", nargs="*", default=[],
+               help="extra predictors of the 'null' model for losses only (NOTE 14/12/2026)")
 p.add_argument("--null_drop", nargs="*", default=[], help="predictors to drop one at a time from the null")
 p.add_argument("--forward_null", choices=["matched", "max"], default="max",
                help="matched: the winner vs its own shifts; max: the winner vs the best SHIFTED candidate of every shift "
@@ -866,9 +874,11 @@ def patient_null_job(job):
 
 
 if a.step2_null is not None:
-    missing = [f for f in a.step2_null if f not in D.columns]
+    missing = [f for f in a.step2_null + a.step2_null_gain_extra + a.step2_null_loss_extra if f not in D.columns]
     if missing:
-        sys.exit(f"ERROR: --step2_null predictors not in the dataset: {missing}")
+        sys.exit(f"ERROR: --step2_null(_gain_extra / _loss_extra) predictors not in the dataset: {missing}")
+    # NOTE (14/12/2026): per-layer extra predictors of the 'null' model
+    NULL_EXTRA = {"cna_gain": list(a.step2_null_gain_extra), "cna_loss": list(a.step2_null_loss_extra)}
     if not a.one_per_group:
         sys.exit("ERROR: --step2_null needs --one_per_group (the 'all' null uses the group representatives)")
     # global bin grid: every 100 kb position 1..last dataset bin of each chromosome, in genome order
@@ -924,7 +934,11 @@ if a.step2_null is not None:
         PA, QA, CSG, CEG = map(np.array, (PA, QA, CSG, CEG))
     NULLS = {"exposure_only": [], "null": list(a.step2_null), "all": list(MODEL_FEATS)}
     with Pool(min(a.workers, 6)) as pool:
-        ETA = pool.map(step2_job, [(nm, fs, l) for nm, fs in NULLS.items() for l in ["cna_gain", "cna_loss"]])
+        ETA = pool.map(step2_job, [(nm, fs + (NULL_EXTRA[l] if nm == "null" else []), l)
+                                   for nm, fs in NULLS.items() for l in ["cna_gain", "cna_loss"]])
+    for l in ["cna_gain", "cna_loss"]:
+        if NULL_EXTRA[l]:
+            log(f"  'null' model for {l}: {a.step2_null} + layer-specific {NULL_EXTRA[l]}")
     EXP, BPROP = {}, {}
     for nm, l, ridge, eta in ETA:
         b = np.zeros(NG)
