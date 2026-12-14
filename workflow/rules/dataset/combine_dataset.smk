@@ -22,10 +22,23 @@ COMBINE_INPUT_NAMES = ["DARs", "centromeres", "telomeres", "coding_mutations", "
                        "num_overlaps_lncRNA", "num_overlaps_miRNA", "num_overlaps_rRNA", "dist_protein_coding", "dist_lncRNA",
                        "dist_miRNA", "dist_rRNA", "TSG", "OG", "repliseq", "ohnologs", "paralogs", "haploinsufficiency", "hic",
                        "interactors", "GTEx"]
+# NOTE (2026-12-14): only TISSUE-DEPENDENT inputs can be excluded (inputs that depend on the cohort / tissue / cell line,
+# for cohorts without that data, e.g. PRAD has no Repli-seq, Hi-C or tumour-vs-normal ATAC). Tissue-independent inputs
+# (GC, genes, centromeres/telomeres, fragile sites, CDS, coding_sites, ohnologs/paralogs, haploinsufficiency,
+# interactors) are always in the dataset. Epigenomes are not excludable: without the cohort's tissue use
+# tissue_type_Roadmap = anyTissue with epigenome_averaging_methods = weighted.
+# Excluded repliseq / hic / DARs are also not computed (rule all targets and sample lists skipped, see the snakefile).
+TISSUE_DEPENDENT_INPUT_NAMES = ["repliseq", "hic", "DARs", "GTEx", "TSG", "OG", "dist_to_essential", "bin_level_essentiality",
+                                "coding_mutations", "coding_mutation_counts", "noncoding_mutations", "ampl_frequency",
+                                "del_frequency"]
 DATASET_EXCLUDED_INPUTS = set(config.get("dataset_excluded_inputs", None) or [])
 _unknown = DATASET_EXCLUDED_INPUTS - set(COMBINE_INPUT_NAMES)
 if _unknown:
-    raise ValueError(f"dataset_excluded_inputs: nomi sconosciuti {sorted(_unknown)}; validi: {COMBINE_INPUT_NAMES}")
+    raise ValueError(f"dataset_excluded_inputs: unknown names {sorted(_unknown)}; valid (tissue-dependent) names: {TISSUE_DEPENDENT_INPUT_NAMES}")
+_not_tissue_dependent = DATASET_EXCLUDED_INPUTS - set(TISSUE_DEPENDENT_INPUT_NAMES)
+if _not_tissue_dependent:
+    raise ValueError(f"dataset_excluded_inputs: {sorted(_not_tissue_dependent)} are not tissue-dependent and cannot be excluded; "
+                     f"only these can: {TISSUE_DEPENDENT_INPUT_NAMES}")
 
 def opt_input(name, path):
     """Percorso dell'input, oppure [] (nessun file richiesto) se l'input e' escluso da config."""

@@ -512,9 +512,25 @@ if epigenome_averaging_method == "weighted":
               f"falling back to the plain mean (same numbers).", file=sys.stderr)
 gender_COSMIC, gender_DepMap, gender_GDC = map_gender(mapping_file_gender_location, gender)
 
-SRA_ids_repliseq = get_SRA_ids(selected_samples_file_repliseq)
+# NOTE (2026-12-14): tissue-dependent inputs excluded in the config (dataset_excluded_inputs, validated in
+# combine_dataset.smk) are not computed at all: for an excluded repliseq / hic the sample list of the cell line is not
+# read (a cohort without that assay, e.g. PRAD with cell line "none", has no config/<cell_line>_selected_samples_* file)
+# and its rule all target is not requested.
+DATASET_EXCLUDED_INPUTS_ALL = set(config.get("dataset_excluded_inputs", None) or [])
+REPLISEQ_EXCLUDED = "repliseq" in DATASET_EXCLUDED_INPUTS_ALL
+HIC_EXCLUDED = "hic" in DATASET_EXCLUDED_INPUTS_ALL
+# cell line "none" in the mapping = the cohort has no such assay: it must be excluded in the config, otherwise the
+# missing sample list would fail below with an unclear FileNotFoundError
+if repliseq_cell_line == "none" and not REPLISEQ_EXCLUDED:
+    raise ValueError(f"repliseq_cell_line is 'none' for {tumor_type} in {mapping_file_tt_location}: add 'repliseq' to "
+                     f"dataset_excluded_inputs in the config (current list: {sorted(DATASET_EXCLUDED_INPUTS_ALL)})")
+if hic_cell_line == "none" and not HIC_EXCLUDED:
+    raise ValueError(f"hic_cell_line is 'none' for {tumor_type} in {mapping_file_tt_location}: add 'hic' to "
+                     f"dataset_excluded_inputs in the config (current list: {sorted(DATASET_EXCLUDED_INPUTS_ALL)})")
+
+SRA_ids_repliseq = get_SRA_ids(selected_samples_file_repliseq) if not REPLISEQ_EXCLUDED else []
 SRA_ids_atacseq = get_SRA_ids(selected_samples_location_atacseq)
-SRA_ids_hic = get_SRA_ids(selected_samples_file_hic)
+SRA_ids_hic = get_SRA_ids(selected_samples_file_hic) if not HIC_EXCLUDED else []
 
 SRA_tumor_ids_atacseq = get_SRA_condition_ids(selected_samples_location_atacseq, "tumor")
 SRA_normal_ids_atacseq = get_SRA_condition_ids(selected_samples_location_atacseq, "NAT")
@@ -1015,18 +1031,20 @@ rule all:
         ),
 
         # ---- Phase 10: RepliSeq module ----
-        expand(
+        # NOTE (2026-12-14): not requested when "repliseq" is in dataset_excluded_inputs (config)
+        (expand(
             "data/repliseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{cov_thr}_{smoothing_size}_{repliseq_cell_line}",
             assembly_code=assembly_code, window_mode=window_mode, window_size=window_sizes, step=steps,
             mapq_thr=mapq_thr, cov_thr=cov_thr, smoothing_size=smoothing_size, repliseq_cell_line=repliseq_cell_line
-        ),
+        ) if not REPLISEQ_EXCLUDED else []),
 
         # ---- Phase 12: Hi-C module ----
-        expand(
+        # NOTE (2026-12-14): not requested when "hic" is in dataset_excluded_inputs (config)
+        (expand(
             "data/hic/{assembly_code}_{mapq_thr}_{window_mode}_{window_size}_{step}_{hic_cell_line}.eigen",
             assembly_code=assembly_code, mapq_thr=mapq_thr, window_mode=window_mode,
             window_size=window_sizes, step=steps, hic_cell_line=hic_cell_line
-        ),
+        ) if not HIC_EXCLUDED else []),
 
         # ---- Phase 11: ATAC-seq module (alignment through CNVkit-scaled counts, cohort
         #      exploration, and bin-level DARs; peak-calling/Genrich chain not active per
