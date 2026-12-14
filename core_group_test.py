@@ -137,6 +137,19 @@ NOTE (14/12/2026, Gab: "re-place terminal events as terminal"): --terminal_ancho
   b(end); TERMINAL events are re-placed at a chromosome end - any chromosome, p or q end, anchored at the first / last
   PROBED bin (acrocentric p arms have no probes) - keeping their length, with P ~ b(internal end) only (the telomeric
   side is not a breakpoint, as in the breakpoint background, which skips chromosome ends). Counts per kind are logged.
+NOTE (14/12/2026, Gab: "add the arm-level events and the patient-aware null") --patient_null R (needs --merge_gap > 0):
+  a SAMPLED null, R replicates, with the 'null' breakpoint propensity b. Rules agreed with Gab 14/12:
+  - every merged altered event of a patient is re-placed: chromosome-level events on a random chromosome, arm-level
+    events on a random arm, P proportional to probed length (number of bins with probes); the re-placed event covers
+    the whole probed chromosome / arm (first to last probed bin; acrocentric p arms have no probes -> not a target);
+    focal events as in the exact null (interstitial P ~ b(start) x b(end); terminal events anchored with
+    --terminal_anchor), keeping their length;
+  - patient-aware: a re-placed event may not overlap ANY other event of the same patient (gain or loss);
+  - placement order per patient: chromosome, then arm, then focal events by decreasing length; an event with no free
+    valid position is dropped and counted in the log.
+  Frequencies (patients with an event covering the bin, per layer): focal-only and all events (focal + arm +
+  chromosome), observed and null (mean and SD over replicates). Outputs step2_patient_bins.tsv.gz and
+  step2_patient_reps.npz (per-replicate counts, for the test, later).
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -196,6 +209,8 @@ p.add_argument("--censor_union", action="store_true",
 p.add_argument("--censor_union_dist", type=float, default=None, help="bp; default = --bin_size")
 p.add_argument("--terminal_anchor", action="store_true",
                help="step 2: re-place terminal events at chromosome ends, weighted by their internal end (NOTE 14/12/2026)")
+p.add_argument("--patient_null", type=int, default=0,
+               help="step 2: replicates of the sampled patient-aware null with arm / chromosome events (NOTE 14/12/2026)")
 p.add_argument("--drop_driver_segments", action="store_true",
                help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
@@ -788,6 +803,57 @@ def step2_job(job):
     return name, layer, ridge, eta
 
 
+# NOTE (14/12/2026): --patient_null worker; uses globals set in the step-2 block before the Pool is created (fork)
+def patient_null_job(job):
+    """job = (list of patient indices in PN_PAT, seed). Returns per-replicate covering counts of these patients
+    (dict (layer, 'focal' / 'all') -> int32 array R x NG) and the number of events that found no free position."""
+    pat_ids, seed = job
+    rng = np.random.default_rng(seed)
+    R = a.patient_null
+    cov = {(l, k): np.zeros((R, NG), np.int32) for l in ("cna_gain", "cna_loss") for k in ("focal", "all")}
+    n_fail = {"chromosome": 0, "arm": 0, "focal": 0}
+    all_starts = np.arange(NG)
+    for i in pat_ids:
+        kinds, layers, Ls, terms = PN_PAT[i]
+        for r in range(R):
+            occ = np.zeros(NG, np.int32)
+            cum = np.zeros(NG + 1, np.int64)
+            for kind, l, L, term in zip(kinds, layers, Ls, terms):
+                if kind in ("chromosome", "arm"):
+                    S0, E0, W0 = (PN_CHR_S, PN_CHR_E, PN_CHR_W) if kind == "chromosome" else (PN_ARM_S, PN_ARM_E, PN_ARM_W)
+                    w = W0 * ((cum[E0 + 1] - cum[S0]) == 0)
+                    if w.sum() <= 0:
+                        n_fail[kind] += 1; continue
+                    j = int(np.searchsorted(np.cumsum(w), rng.random() * w.sum(), side="right"))
+                    g0, g1 = int(S0[j]), int(E0[j])
+                else:
+                    b = PN_B[l]
+                    if term:
+                        ep = np.minimum(PA + L - 1, NG - 1); sq = np.maximum(QA - L + 1, 0)
+                        okp = (PA + L - 1 <= CEG) & ((cum[ep + 1] - cum[PA]) == 0)
+                        okq = (QA - L + 1 >= CSG) & ((cum[QA + 1] - cum[sq]) == 0)
+                        w = np.concatenate([np.where(okp, b[ep], 0.0), np.where(okq, b[sq], 0.0)])
+                        if w.sum() <= 0:
+                            n_fail["focal"] += 1; continue
+                        j = int(np.searchsorted(np.cumsum(w), rng.random() * w.sum(), side="right"))
+                        g0, g1 = (int(PA[j]), int(ep[j])) if j < len(PA) else (int(sq[j - len(PA)]), int(QA[j - len(PA)]))
+                    else:
+                        st = all_starts[:NG - L + 1]
+                        ok = (st + L - 1 <= chrom_end_g[st]) & ((cum[st + L] - cum[st]) == 0)
+                        w = np.where(ok, b[st] * b[np.minimum(st + L - 1, NG - 1)], 0.0)
+                        if w.sum() <= 0:
+                            n_fail["focal"] += 1; continue
+                        g0 = int(np.searchsorted(np.cumsum(w), rng.random() * w.sum(), side="right")); g1 = g0 + L - 1
+                if occ[g0:g1 + 1].any():   # guard: the free-span test must make this impossible
+                    raise RuntimeError(f"--patient_null: event placed on an occupied span ({kind}, {l}, bins {g0}-{g1})")
+                occ[g0:g1 + 1] = 1
+                cum[1:] = np.cumsum(occ)
+                cov[(l, "all")][r, g0:g1 + 1] += 1
+                if kind == "focal":
+                    cov[(l, "focal")][r, g0:g1 + 1] += 1
+    return cov, n_fail
+
+
 if a.step2_null is not None:
     missing = [f for f in a.step2_null if f not in D.columns]
     if missing:
@@ -893,6 +959,86 @@ if a.step2_null is not None:
         BPROP[(nm, l)] = b
         log(f"  {nm} {l}: ridge {ridge:g}; Spearman obs vs exp over bins with probes "
             f"{pd.Series(OBS[l][ok]).corr(pd.Series(expv[ok]), method='spearman'):.3f}")
+    # NOTE (14/12/2026): --patient_null: sampled patient-aware null with arm / chromosome events (see header)
+    if a.patient_null > 0:
+        if a.merge_gap <= 0:
+            sys.exit("ERROR: --patient_null needs --merge_gap > 0 (it re-places the merged altered events of each patient)")
+        AE = BS[BS["scale"].isin(["arm", "chromosome"]) & BS["chr"].isin(CHROMS)].copy()
+        AE["layer"] = np.where(AE["seg_mean"] > 0, "cna_gain", "cna_loss")
+        last_g = {ch: int(np.where(grid_chr == ch)[0][-1]) for ch in CHROMS}
+        AE["g0"] = [gpos.get((c, int(i)), -1) for c, i in zip(AE["chr"], AE["start"] // a.bin_size + 1)]
+        AE["g1"] = [gpos.get((c, int(i)), last_g[c]) for c, i in zip(AE["chr"], (AE["end"] - 1) // a.bin_size + 1)]
+        n_bad = int((AE["g0"] < 0).sum())
+        AE = AE[AE["g0"] >= 0]
+        AE["L"] = AE["g1"] - AE["g0"] + 1
+        AE["terminal"] = False
+        log(f"  --patient_null: arm / chromosome events {len(AE)} "
+            f"{AE.groupby(['layer', 'scale']).size().to_dict()} ({n_bad} starting beyond the dataset bins dropped)")
+        # target spans: probed chromosomes and arms (a bin is in p if it ends before the centromere start, in q if it
+        # starts after the centromere end); weight = number of probed bins in the span
+        CHR_S, CHR_E, CHR_W, ARM_S, ARM_E, ARM_W, arm_names = [], [], [], [], [], [], []
+        for ch in CHROMS:
+            k = np.where(grid_chr == ch)[0]
+            kp = k[probe_g[k] > 0]
+            if len(kp) == 0:
+                continue
+            CHR_S.append(kp[0]); CHR_E.append(kp[-1]); CHR_W.append(len(kp))
+            if ch not in CEN.index:
+                continue
+            for arm, m in (("p", grid_idx[kp] * a.bin_size <= CEN.loc[ch, "cs"]),
+                           ("q", (grid_idx[kp] - 1) * a.bin_size >= CEN.loc[ch, "ce"])):
+                if m.sum() > 0:
+                    ARM_S.append(kp[m][0]); ARM_E.append(kp[m][-1]); ARM_W.append(int(m.sum())); arm_names.append(f"{ch}{arm}")
+        PN_CHR_S, PN_CHR_E, PN_CHR_W = np.array(CHR_S), np.array(CHR_E), np.array(CHR_W, float)
+        PN_ARM_S, PN_ARM_E, PN_ARM_W = np.array(ARM_S), np.array(ARM_E), np.array(ARM_W, float)
+        log(f"  --patient_null: {len(PN_CHR_S)} target chromosomes, {len(PN_ARM_S)} target arms ({', '.join(arm_names)})")
+        if not a.terminal_anchor:   # PA / QA are only built with --terminal_anchor; unused then (no terminal events)
+            PA = QA = CSG = CEG = np.array([], np.int64)
+        PN_B = {l: BPROP[("null", l)] for l in ("cna_gain", "cna_loss")}
+        ok = probe_g > 0
+        ALL = pd.concat([ev.assign(scale="focal")[["sample", "layer", "scale", "g0", "g1", "L", "terminal"]],
+                         AE[["sample", "layer", "scale", "g0", "g1", "L", "terminal"]]], ignore_index=True)
+        # observed: same-patient overlaps (the null forbids them; segmentation should not produce them)
+        o = ALL.sort_values(["sample", "g0"])
+        prev_g1 = o.groupby("sample")["g1"].cummax().groupby(o["sample"]).shift()
+        log(f"  --patient_null: observed events overlapping an earlier event of the same patient: "
+            f"{int((o['g0'] <= prev_g1).sum())} of {len(o)}")
+        OBS_P = {}
+        for l in ("cna_gain", "cna_loss"):
+            for k, sub in (("focal", ALL[(ALL["layer"] == l) & (ALL["scale"] == "focal")]), ("all", ALL[ALL["layer"] == l])):
+                diff = np.zeros(NG + 1)
+                np.add.at(diff, sub["g0"].to_numpy(), 1); np.add.at(diff, sub["g1"].to_numpy() + 1, -1)
+                OBS_P[(l, k)] = np.cumsum(diff)[:NG]
+        # per patient, placement order: chromosome, arm, focal by decreasing length
+        rank = {"chromosome": 0, "arm": 1, "focal": 2}
+        ALL["rank"] = ALL["scale"].map(rank)
+        ALL = ALL.sort_values(["sample", "rank", "L"], ascending=[True, True, False])
+        PN_PAT = [(g["scale"].tolist(), g["layer"].tolist(), g["L"].astype(int).tolist(), g["terminal"].astype(bool).tolist())
+                  for _, g in ALL.groupby("sample", sort=True)]
+        chunks = np.array_split(np.arange(len(PN_PAT)), a.workers)
+        log(f"  --patient_null: {len(PN_PAT)} patients, {len(ALL)} events, {a.patient_null} replicates, {a.workers} workers")
+        with Pool(a.workers) as pool:
+            res = pool.map(patient_null_job, [(list(c), a.seed * 100_003 + k) for k, c in enumerate(chunks)])
+        REPS = {key: sum(r_[0][key] for r_ in res) for key in res[0][0]}
+        fails = {kd: sum(r_[1][kd] for r_ in res) for kd in ("chromosome", "arm", "focal")}
+        n_kind = ALL["scale"].value_counts().to_dict()
+        log(f"  --patient_null: events with no free valid position (dropped), summed over replicates: "
+            + ", ".join(f"{kd} {fails[kd]} of {n_kind.get(kd, 0) * a.patient_null}" for kd in fails))
+        for l in ("cna_gain", "cna_loss"):
+            tot_f = REPS[(l, "focal")].sum(axis=1)
+            obs_f = ALL.loc[(ALL["layer"] == l) & (ALL["scale"] == "focal"), "L"].sum()
+            log(f"  --patient_null {l}: focal covered bins per replicate {tot_f.mean():.0f} (observed {obs_f}); "
+                f"Spearman obs vs mean null over bins with probes: focal "
+                f"{pd.Series(OBS_P[(l, 'focal')][ok]).corr(pd.Series(REPS[(l, 'focal')].mean(0)[ok]), method='spearman'):.3f}, "
+                f"all {pd.Series(OBS_P[(l, 'all')][ok]).corr(pd.Series(REPS[(l, 'all')].mean(0)[ok]), method='spearman'):.3f}")
+        cols = {"chr": grid_chr, "idx": grid_idx, "probe_density": probe_g}
+        for (l, k), v in REPS.items():
+            cols[f"obs_{k}_{l}"] = OBS_P[(l, k)]
+            cols[f"exp_{k}_{l}"] = v.mean(axis=0)
+            cols[f"sd_{k}_{l}"] = v.std(axis=0, ddof=1) if a.patient_null > 1 else np.nan
+        pd.DataFrame(cols).to_csv(f"{out}/step2_patient_bins.tsv.gz", sep="\t", index=False)
+        np.savez_compressed(f"{out}/step2_patient_reps.npz", **{f"{k}_{l}": v.astype(np.int16) for (l, k), v in REPS.items()})
+        log(f"written {out}/step2_patient_bins.tsv.gz, step2_patient_reps.npz")
     # genes
     GB = pd.read_csv(f"{R0}/resources/reference_data/gencode/PC/v45_gene.sorted.bed", sep="\t", header=None,
                      usecols=[0, 1, 2, 3, 4], names=["chr", "start", "end", "ensg", "gene"])
