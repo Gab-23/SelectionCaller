@@ -1,5 +1,6 @@
 import pandas
 import os
+import re  # NOTE (2026-12-15): custom lookup path
 import sys  # NOTE (2026-12-14): for the epigenome_averaging_methods fallback note on stderr
 from snakefile_helpers.helpers_dataset import * 
 
@@ -466,6 +467,7 @@ if window_mode == "binned" and any([step > 0 for step in steps]):
 
 WINDOW_MODE_IS_CUSTOM = window_mode == "custom"
 CUSTOM_BACKBONE_PATH = None
+CUSTOM_LOOKUP_PATH = None
 CUSTOM_FEATURE_BIN_SIZE = None
 if WINDOW_MODE_IS_CUSTOM:
     if [int(w) for w in window_sizes] != [0] or [int(s) for s in steps] != [0]:
@@ -478,12 +480,32 @@ if WINDOW_MODE_IS_CUSTOM:
     if not os.path.isfile(CUSTOM_BACKBONE_PATH):
         raise FileNotFoundError(f"ERROR, custom_backbone_path '{CUSTOM_BACKBONE_PATH}' does not exist "
                                 f"(window_mode is 'custom': give the BED of the regions, see get_backbone_file.R)")
+    # NOTE (2026-12-15): the BED's 4th column is the region's own ID (clusterID); binIDs are assigned by get_backbone_file.R and
+    # the lookup table binID <-> clusterID is written next to the BED: <BED path without .bed>.binID_lookup.tsv
+    CUSTOM_LOOKUP_PATH = re.sub(r"\.bed$", "", CUSTOM_BACKBONE_PATH) + ".binID_lookup.tsv"
     CUSTOM_FEATURE_BIN_SIZE = int(_single(config.get("custom_backbone_feature_bin_size", None) or [20000],
                                           "custom_backbone_feature_bin_size"))
     if CUSTOM_FEATURE_BIN_SIZE <= 0:
         raise ValueError(f"ERROR, custom_backbone_feature_bin_size must be > 0 bp, got {CUSTOM_FEATURE_BIN_SIZE}")
     print(f"NOTE: custom backbone {CUSTOM_BACKBONE_PATH}; Repli-seq / Hi-C / DARs computed on {CUSTOM_FEATURE_BIN_SIZE} bp bins "
           f"and mapped onto the regions", file=sys.stderr)
+
+# NOTE (2026-12-15): optional target for a custom backbone: tab-separated file with header, column clusterID (the IDs of the
+# BED in custom_backbone_path) + the columns listed in custom_target_columns (e.g. [delta]; other columns of the file, e.g.
+# N and T, are ignored). process_custom_target translates clusterID -> binID with the lookup table and combine_dataset merges
+# it. Config-only, not in the dataset name. Only with window_mode custom.
+CUSTOM_TARGET_PATH = None
+CUSTOM_TARGET_COLUMNS = None
+if config.get("custom_target_path", None):
+    if not WINDOW_MODE_IS_CUSTOM:
+        raise ValueError(f"ERROR, custom_target_path is set but window_mode is '{window_mode}': its clusterIDs refer to a custom backbone, "
+                         f"use it only with window_mode 'custom'")
+    CUSTOM_TARGET_PATH = _single(config["custom_target_path"], "custom_target_path")
+    if not os.path.isfile(CUSTOM_TARGET_PATH):
+        raise FileNotFoundError(f"ERROR, custom_target_path '{CUSTOM_TARGET_PATH}' does not exist")
+    CUSTOM_TARGET_COLUMNS = config.get("custom_target_columns", None) or []
+    if len(CUSTOM_TARGET_COLUMNS) == 0:
+        raise ValueError("ERROR, custom_target_path is set but custom_target_columns is missing: list the target column(s), e.g. [delta]")
 
 # Window used by the modules that need regular bins (Repli-seq, Hi-C, ATAC): the dataset's own window, or the standard
 # binned backbone when the dataset backbone is custom.
@@ -622,6 +644,7 @@ include: "rules/blacklisted_regions/get_blacklisted_regions.smk"
 ####
 
 include: "rules/backbone/get_backbone_file.smk"
+include: "rules/backbone/get_custom_backbone_file.smk"  # NOTE (2026-12-15): window_mode custom only
 include: "rules/backbone/filter_backbone.smk"
 include: "rules/backbone/sort_backbone.smk"
 include: "rules/backbone/annotate_backbone.smk"
@@ -846,6 +869,7 @@ include: "rules/dataset/explore_datatypes.smk"
 include: "rules/dataset/cap_distance_feature.smk"
 include: "rules/dataset/combine_dataset.smk"
 include: "rules/dataset/map_bins_to_custom_regions.smk"  # NOTE (2026-12-14): custom backbone, see config parsing
+include: "rules/dataset/process_custom_target.smk"  # NOTE (2026-12-15): custom_target_path, see config parsing
 #   combine_dataset.R and the rule have been fully reviewed, fixed (5 confirmed bugs, see
 #   README) and unit-tested with toy data covering every input/output. Both blockers
 #   (ATAC-seq DARs and RepliSeq) are now migrated as of Phase 11/10, so this is now active.

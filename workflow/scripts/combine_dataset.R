@@ -41,6 +41,10 @@ input_path_haploinsufficiency                 <- args$input_path_haploinsufficie
 input_path_hic                                <- args$input_path_hic
 input_path_interactors                        <- args$input_path_interactors
 input_path_GTEx                               <- args$input_path_GTEx
+input_path_custom_target                      <- args$input_path_custom_target    # NOTE (2026-12-15): opt-in target of a custom backbone (e.g. delta)
+# NOTE (2026-12-15): custom backbone only: lookup binID <-> clusterID. Deliberately NOT named input_path_*: it is not a feature
+# table to merge (the loop below collects every input_path_* variable), it only adds the clusterID column before writing.
+custom_lookup_file                            <- args$input_path_custom_lookup
 
 output_path_dataset                           <- args$output_path_dataset
 output_path_corr_plot                         <- args$output_path_corr
@@ -162,6 +166,19 @@ bool_multicollinearity <- any(cor.test.result$FDR < FDR_thr, na.rm = TRUE)
 coords <- do.call(rbind, strsplit(dataset$binID, "_"))
 chr_num <- suppressWarnings(as.numeric(dplyr::recode(coords[,1], X = "23", Y = "24")))   # cromosoma X (e Y) in fondo, in ordine
 dataset <- dataset[order(chr_num, as.numeric(coords[,2])),]
+
+# NOTE (2026-12-15): custom backbone: clusterID (the region's own ID) as second column, from the lookup table
+if (!is.null(custom_lookup_file)) {
+    custom_lookup <- read.delim(file = custom_lookup_file, header = T, sep = "\t", quote = "",
+                                colClasses = c(binID = "character", clusterID = "character"))
+    clusterIDs <- custom_lookup$clusterID[match(dataset$binID, custom_lookup$binID)]
+    if (any(is.na(clusterIDs))) {
+        stop(sprintf("%d binIDs of the dataset are not in the lookup table %s (e.g. %s)", sum(is.na(clusterIDs)),
+                     custom_lookup_file, dataset$binID[is.na(clusterIDs)][1]))
+    }
+    dataset <- data.frame(binID = dataset$binID, clusterID = clusterIDs, dataset[setdiff(colnames(dataset), "binID")], check.names = F)
+    message(sprintf("clusterID column added from %s", custom_lookup_file))
+}
 
 writeLines(text = as.character(bool_multicollinearity), con = output_path_bool_multicollinearity, sep = "\n")
 write.table(x = dataset, file = output_path_dataset, sep = "\t", quote = F, col.names = T, row.names = F)

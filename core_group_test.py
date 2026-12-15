@@ -158,6 +158,11 @@ NOTE (14/12/2026, Gab: "rebuild the background with fragile sites"; modules ente
   selection on the clean target kept them) --step2_null_gain_extra F ... / --step2_null_loss_extra F ...: predictors
   added to the 'null' model of ONE layer only (e.g. eigen_5 for gains, num.overlapping.FGS for losses). Default none =
   unchanged.
+NOTE (14/12/2026, Gab: "use 3 Mb as cutoff and rerun the focal test") --short_max_bp X: step 2 observes, re-places and
+  counts only SHORT focal events (merged event end - start <= X bp); longer focal events are treated like arm events:
+  with --patient_null they stay at their observed position and occupy the patient's genome (needs --fix_large_events),
+  and they are not counted in the focal frequency (they are in the 'all events' one). The breakpoint background is
+  unchanged (learned on all focal events). Default 0 = off.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -221,6 +226,8 @@ p.add_argument("--patient_null", type=int, default=0,
                help="step 2: replicates of the sampled patient-aware null with arm / chromosome events (NOTE 14/12/2026)")
 p.add_argument("--fix_large_events", action="store_true",
                help="--patient_null: keep arm / chromosome events at their observed position (NOTE 14/12/2026)")
+p.add_argument("--short_max_bp", type=float, default=0,
+               help="step 2: only focal events <= this length (bp) are re-placed and counted (NOTE 14/12/2026)")
 p.add_argument("--drop_driver_segments", action="store_true",
                help="remove focal segments overlapping an IntOGen driver before counting breakpoints (NOTE 11/12/2026)")
 p.add_argument("--step2_null", nargs="*", default=None, help="predictors of the CNA null: run step 2 (NOTE 11/12/2026)")
@@ -237,6 +244,8 @@ p.add_argument("--seed", type=int, default=1)
 p.add_argument("--workers", type=int, default=30)
 p.add_argument("--out_dir", default=None)
 a = p.parse_args()
+if a.short_max_bp > 0 and a.patient_null > 0 and not a.fix_large_events:   # NOTE (14/12/2026)
+    sys.exit("ERROR: --short_max_bp with --patient_null needs --fix_large_events (long focal events stay in place)")
 if a.fix_large_events and a.patient_null <= 0:   # NOTE (14/12/2026)
     sys.exit("ERROR: --fix_large_events needs --patient_null > 0 (it only changes the patient-aware null)")
 R0 = a.root
@@ -835,7 +844,7 @@ def patient_null_job(job):
             occ = np.zeros(NG, np.int32)
             cum = np.zeros(NG + 1, np.int64)
             for kind, l, L, term, og0 in zip(kinds, layers, Ls, terms, obs_g0):
-                fixed = a.fix_large_events and kind in ("chromosome", "arm")
+                fixed = a.fix_large_events and kind in ("chromosome", "arm", "focal_long")
                 if fixed:   # NOTE (14/12/2026): observed position kept; may overlap another fixed event (as observed)
                     g0, g1 = int(og0), int(og0) + L - 1
                 elif kind in ("chromosome", "arm"):
@@ -906,6 +915,15 @@ if a.step2_null is not None:
     ev["L"] = ev["g1"] - ev["g0"] + 1
     if (ev["L"] <= 0).any():   # NOTE (11/12/2026): fail loudly on segments with end <= start
         sys.exit(f"ERROR: {int((ev['L'] <= 0).sum())} focal segments with end <= start in {SEGMENTS[a.cohort]}")
+    # NOTE (14/12/2026): --short_max_bp: long focal events leave the re-placed / counted set
+    EV_LONG = ev.iloc[0:0].copy()
+    if a.short_max_bp > 0:
+        long_m = (ev["end"] - ev["start"]) > a.short_max_bp
+        EV_LONG = ev[long_m].copy(); ev = ev[~long_m].copy()
+        for l in ["cna_gain", "cna_loss"]:
+            log(f"  --short_max_bp {a.short_max_bp:g}: {l} short events {int((ev['layer'] == l).sum())} "
+                f"({int(ev.loc[ev['layer'] == l, 'L'].sum())} bins covered), long focal events set aside "
+                f"{int((EV_LONG['layer'] == l).sum())} ({int(EV_LONG.loc[EV_LONG['layer'] == l, 'L'].sum())} bins covered)")
     log(f"STEP 2: focal events {len(ev)} ({ev['layer'].value_counts().to_dict()}); {n_out} with an end beyond the "
         f"dataset bins dropped; grid {NG} bins; null predictors {a.step2_null}")
     # observed events covering each grid bin
@@ -997,6 +1015,8 @@ if a.step2_null is not None:
         AE = AE[AE["g0"] >= 0]
         AE["L"] = AE["g1"] - AE["g0"] + 1
         AE["terminal"] = False
+        if len(EV_LONG):   # NOTE (14/12/2026): long focal events (--short_max_bp) stay in place like arm events
+            AE = pd.concat([AE, EV_LONG.assign(scale="focal_long", terminal=False)], ignore_index=True)
         log(f"  --patient_null: arm / chromosome events {len(AE)} "
             f"{AE.groupby(['layer', 'scale']).size().to_dict()} ({n_bad} starting beyond the dataset bins dropped)")
         # target spans: probed chromosomes and arms (a bin is in p if it ends before the centromere start, in q if it
@@ -1035,7 +1055,7 @@ if a.step2_null is not None:
                 np.add.at(diff, sub["g0"].to_numpy(), 1); np.add.at(diff, sub["g1"].to_numpy() + 1, -1)
                 OBS_P[(l, k)] = np.cumsum(diff)[:NG]
         # per patient, placement order: chromosome, arm, focal by decreasing length
-        rank = {"chromosome": 0, "arm": 1, "focal": 2}
+        rank = {"chromosome": 0, "arm": 1, "focal_long": 1, "focal": 2}
         ALL["rank"] = ALL["scale"].map(rank)
         ALL = ALL.sort_values(["sample", "rank", "L"], ascending=[True, True, False])
         PN_PAT = [(g["scale"].tolist(), g["layer"].tolist(), g["L"].astype(int).tolist(), g["terminal"].astype(bool).tolist(),
@@ -1051,7 +1071,8 @@ if a.step2_null is not None:
         fails = {kd: sum(r_[1][kd] for r_ in res) for kd in ("chromosome", "arm", "focal")}
         n_kind = ALL["scale"].value_counts().to_dict()
         log(f"  --patient_null: events with no free valid position (dropped), summed over replicates: "
-            + ", ".join(f"{kd} {fails[kd]} of {n_kind.get(kd, 0) * a.patient_null}" for kd in fails))
+            + ", ".join(f"{kd} {fails[kd]} of {n_kind.get(kd, 0) * a.patient_null}" for kd in fails)
+            + (f"; long focal events kept in place: {n_kind.get('focal_long', 0)}" if a.short_max_bp > 0 else ""))
         for l in ("cna_gain", "cna_loss"):
             tot_f = REPS[(l, "focal")].sum(axis=1)
             obs_f = ALL.loc[(ALL["layer"] == l) & (ALL["scale"] == "focal"), "L"].sum()

@@ -109,6 +109,10 @@ PYEOF
 
 mkdir -p "$TMP/out"
 RC=0
+# NOTE (2026-12-15): opt-in target of a custom backbone (custom_target_path -> process_custom_target), here delta for bins 1_1..1_20
+{ printf "binID\tdelta\n"; for i in $(seq 1 20); do printf "1_%d\t0.%02d\n" "$i" "$i"; done; } > "$TMP/custom_target.tsv"
+# NOTE (2026-12-15): custom backbone lookup binID <-> clusterID, adds a clusterID column (not merged as a feature)
+{ printf "binID\tclusterID\tchr\tstart\tend\n"; for i in $(seq 1 20); do printf "1_%d\tENST%d_chr1-%d-%d\tchr1\t%d\t%d\n" "$i" "$i" "$i" "$i" "$i" "$((i+1))"; done; } > "$TMP/custom_lookup.tsv"
 Rscript workflow/scripts/combine_dataset.R \
     --input_path_DARs="$TMP/DARs.tsv" \
     --input_path_centromeres="$TMP/centromeres.tsv" \
@@ -139,6 +143,8 @@ Rscript workflow/scripts/combine_dataset.R \
     --input_path_hic="$TMP/hic.tsv" \
     --input_path_interactors="$TMP/interactors.tsv" \
     --input_path_GTEx="$TMP/gtex.tsv" \
+    --input_path_custom_target="$TMP/custom_target.tsv" \
+    --input_path_custom_lookup="$TMP/custom_lookup.tsv" \
     --output_path_dataset="$TMP/out/dataset.tsv" \
     --output_path_corr="$TMP/out/corr.pdf" \
     --output_path_NA_frac_plot="$TMP/out/NA_frac.pdf" \
@@ -168,6 +174,11 @@ check "GTEx values for bin 1_1 pass through unchanged" \
 check "gene-less bins (absent from interactor/GTEx files) are kept with NA" \
     "$(awk -F'\t' 'NR==1{for(i=1;i<=NF;i++)c[$i]=i} $1=="1_19" || $1=="1_20"{print $c["complex_density"], $c["GTEx_genes"]}' "$TMP/out/dataset.tsv" | sort -u)" \
     "NA NA"
+check "clusterID is the second column" "$(head -1 "$TMP/out/dataset.tsv" | cut -f2)" "clusterID"
+check "clusterID matches its binID" "$(awk -F'\t' '$1=="1_7"{print $2}' "$TMP/out/dataset.tsv")" "ENST7_chr1-7-7"
+check "lookup columns chr/start/end not merged as features" "$(head -1 "$TMP/out/dataset.tsv" | tr '\t' '\n' | grep -c '^chr$\|^start$\|^end$')" "0"
+check "custom target (delta) merged by binID, value unchanged" \
+    "$(awk -F'\t' 'NR==1{for(i=1;i<=NF;i++)c[$i]=i} $1=="1_7"{print $c["delta"]}' "$TMP/out/dataset.tsv")" "0.07"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

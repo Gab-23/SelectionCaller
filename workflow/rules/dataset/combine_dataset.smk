@@ -122,7 +122,11 @@ rule combine_dataset:
         # GTEx_cohort and GTEx_release are appended to the dataset name (naming convention:
         # every parameter the matrix depends on is encoded in its name).
         path_interactors=opt_input("interactors", "data/protein_interactions/{assembly_code}_{window_mode}_{window_size}_{step}_v{gencode_version}"),
-        path_GTEx=opt_input("GTEx", "data/GTEx/features/{assembly_code}_{window_mode}_{window_size}_{step}_v{gencode_version}_{GTEx_cohort}_{GTEx_release}")
+        path_GTEx=opt_input("GTEx", "data/GTEx/features/{assembly_code}_{window_mode}_{window_size}_{step}_v{gencode_version}_{GTEx_cohort}_{GTEx_release}"),
+        # NOTE (2026-12-15): opt-in target of a custom backbone (config custom_target_path, e.g. delta beta); absent otherwise
+        path_custom_target="data/custom_target/{assembly_code}_{window_mode}_{window_size}_{step}" if CUSTOM_TARGET_PATH else [],
+        # NOTE (2026-12-15): custom backbone only: lookup binID <-> clusterID, adds a clusterID column to the dataset
+        path_custom_lookup=CUSTOM_LOOKUP_PATH if WINDOW_MODE_IS_CUSTOM else []
     params:
         # NOTE (29/10/2026): argomenti --input_path_<nome>=<file> costruiti dagli input presenti (gli esclusi, vuoti, non
         # vengono passati e combine_dataset.R non li legge). Stessi nomi degli argomenti di prima.
