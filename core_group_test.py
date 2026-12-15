@@ -163,6 +163,13 @@ NOTE (14/12/2026, Gab: "use 3 Mb as cutoff and rerun the focal test") --short_ma
   with --patient_null they stay at their observed position and occupy the patient's genome (needs --fix_large_events),
   and they are not counted in the focal frequency (they are in the 'all events' one). The breakpoint background is
   unchanged (learned on all focal events). Default 0 = off.
+NOTE (15/12/2026, Gab: "test only homozygous deletions on essential genes", threshold -1.3, generator null)
+  --deep_max_seg_mean T (T < 0): step 2 observes, re-places and counts only DEEP deletions = altered focal loss
+  SEGMENTS (not merged events: merging would label the shallow loss in between as deep) with seg_mean < T. With
+  --patient_null, a patient's deep deletions only block each other (they usually sit inside that patient's shallow
+  losses, so shallow and arm events are not placed and do not block); with --short_max_bp, long deep deletions stay in
+  place. The gain layer is empty. Placement weights = the loss breakpoint background (learned on all focal losses).
+  Default 0 = off.
 Usage (cluster, pilot env, project root):
   python core_group_test.py --cohort BRCA [--n_shifts 100] [--workers 30]
 """
@@ -226,6 +233,8 @@ p.add_argument("--patient_null", type=int, default=0,
                help="step 2: replicates of the sampled patient-aware null with arm / chromosome events (NOTE 14/12/2026)")
 p.add_argument("--fix_large_events", action="store_true",
                help="--patient_null: keep arm / chromosome events at their observed position (NOTE 14/12/2026)")
+p.add_argument("--deep_max_seg_mean", type=float, default=0,
+               help="step 2: only deep deletions (loss segments with seg_mean < this, negative) (NOTE 15/12/2026)")
 p.add_argument("--short_max_bp", type=float, default=0,
                help="step 2: only focal events <= this length (bp) are re-placed and counted (NOTE 14/12/2026)")
 p.add_argument("--drop_driver_segments", action="store_true",
@@ -244,6 +253,8 @@ p.add_argument("--seed", type=int, default=1)
 p.add_argument("--workers", type=int, default=30)
 p.add_argument("--out_dir", default=None)
 a = p.parse_args()
+if a.deep_max_seg_mean > 0:   # NOTE (15/12/2026)
+    sys.exit(f"ERROR: --deep_max_seg_mean {a.deep_max_seg_mean} must be negative (a log2 ratio threshold, e.g. -1.3)")
 if a.short_max_bp > 0 and a.patient_null > 0 and not a.fix_large_events:   # NOTE (14/12/2026)
     sys.exit("ERROR: --short_max_bp with --patient_null needs --fix_large_events (long focal events stay in place)")
 if a.fix_large_events and a.patient_null <= 0:   # NOTE (14/12/2026)
@@ -906,6 +917,12 @@ if a.step2_null is not None:
     # NOTE (14/12/2026): merged focal events (BS[use_src], drivers kept) instead of raw segments (S[use]); identical
     # when --merge_gap 0 (BS = S, use_src = use)
     ev = BS[use_src].copy()
+    if a.deep_max_seg_mean < 0:   # NOTE (15/12/2026): deep deletions = raw altered focal loss segments below the threshold
+        deep_m = altered & (S["scale"] == "focal") & (S["seg_mean"] < a.deep_max_seg_mean)
+        ev = S[deep_m].copy()
+        log(f"  --deep_max_seg_mean {a.deep_max_seg_mean:g}: step 2 uses {len(ev)} deep deletion segments in "
+            f"{ev['sample'].nunique()} patients (median length {(ev['end'] - ev['start']).median() / 1e6:.2f} Mb); "
+            f"gains and shallow losses are not used")
     ev["layer"] = np.where(ev["seg_mean"] > 0, "cna_gain", "cna_loss")
     ev = ev[ev["chr"].isin(CHROMS)]
     ev["g0"] = [gpos.get((c, int(i)), -1) for c, i in zip(ev["chr"], ev["start"] // a.bin_size + 1)]
@@ -1015,6 +1032,8 @@ if a.step2_null is not None:
         AE = AE[AE["g0"] >= 0]
         AE["L"] = AE["g1"] - AE["g0"] + 1
         AE["terminal"] = False
+        if a.deep_max_seg_mean < 0:   # NOTE (15/12/2026): deep deletions only block each other
+            AE = AE.iloc[0:0].copy()
         if len(EV_LONG):   # NOTE (14/12/2026): long focal events (--short_max_bp) stay in place like arm events
             AE = pd.concat([AE, EV_LONG.assign(scale="focal_long", terminal=False)], ignore_index=True)
         log(f"  --patient_null: arm / chromosome events {len(AE)} "
