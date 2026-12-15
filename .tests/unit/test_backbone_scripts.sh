@@ -103,6 +103,20 @@ check "mask identical to full" "$(cmp -s "$TMP/custom_full.bed" "$TMP/custom_mas
 check "chrY removal, shared coordinates and overlap counted in the log" \
     "$(grep -c 'chrY=1\|1 rows repeat the coordinates\|1 overlap a previous region' "$TMP/custom.log")" "3"
 
+# NOTE (2026-12-15): chromosome order must follow the chromosome sizes file (bedtools -sorted in filter_backbone), not alphabetical
+printf "chr2\t800\nchr10\t500\nchr1\t1000\n" > "$TMP/chrom_unsorted.sizes"
+printf "chr1\t5\t6\tA\nchr10\t5\t6\tB\nchr2\t5\t6\tC\n" > "$TMP/custom_order.bed"
+Rscript workflow/scripts/get_backbone_file.R \
+    --input_path_chrom_sizes="$TMP/chrom_unsorted.sizes" --input_path_mask=config/non_existing_file \
+    --output_path_full="$TMP/order_full.bed" --output_path_mask="$TMP/order_mask.bed" --output_path_lookup="$TMP/order_lookup.tsv" \
+    --window_mode=custom --window_size=0 --step=0 --input_path_custom_backbone="$TMP/custom_order.bed" 2> /dev/null
+check "chromosomes in the order of the chromosome sizes file" "$(cut -f1 "$TMP/order_full.bed" | tr '\n' ' ')" "chr2 chr10 chr1 "
+if command -v bedtools > /dev/null; then
+    printf "chr2\t0\t1\n" > "$TMP/order_blacklist.bed"
+    check "accepted by bedtools coverage -sorted with that genome file" \
+        "$(bedtools coverage -a "$TMP/order_full.bed" -b "$TMP/order_blacklist.bed" -g "$TMP/chrom_unsorted.sizes" -sorted > /dev/null 2>&1 && echo ok)" "ok"
+fi
+
 custom_must_fail() {
     local desc="$1"; local bed="$2"
     printf "$bed" > "$TMP/bad.bed"

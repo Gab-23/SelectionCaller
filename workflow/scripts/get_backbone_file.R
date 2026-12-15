@@ -96,7 +96,12 @@ if (anyDuplicated(custom_regions$clusterID)) {
 }
 
 # binIDs: per chromosome, 1..n in order of start, end, clusterID (deterministic for the same BED)
-custom_regions <- custom_regions[order(custom_regions$chr, custom_regions$start, custom_regions$end, custom_regions$clusterID), ]
+# NOTE (2026-12-15, fix): chromosomes in the order of the chromosome sizes file (as the binned backbones), not alphabetical:
+# filter_backbone runs bedtools coverage -sorted with the genome file, which refuses any other chromosome order
+# (first real run failed on chr10 before chr2). Chromosomes not in the file (e.g. chrY) go last; the binIDs do not change.
+chromosome_rank <- match(custom_regions$chr, names(chrom_sizes))
+custom_regions <- custom_regions[order(chromosome_rank, custom_regions$chr, custom_regions$start, custom_regions$end,
+                                       custom_regions$clusterID), ]
 index_in_chromosome <- ave(seq_len(nrow(custom_regions)), custom_regions$chr, FUN = seq_along)
 custom_regions$binID <- paste0(sub("^chr", "", custom_regions$chr), "_", index_in_chromosome)
 
