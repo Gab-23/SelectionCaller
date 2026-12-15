@@ -1,0 +1,69 @@
+# NOTE (15/12/2026): PRAD METEOR regions (functional_ge2), target = delta (tumour - normal methylation).
+# Genome-wide models, simple random split (noblocking) as decided by Gab: neighbouring regions and
+# regions with identical coordinates can fall in both train and test.
+
+input_path_datasets:
+  - "data/feature_matrix/hg38_custom_0_0_20_50_500000_none_none_15_200_1_6_PRAD_male_50_0.2_m_prostate_carcinoma_PRAD_Male_0.5_4_v45_anyTissueW_PrimaryTissue_hg38lift_mnemonics_PRAD_0.2_PRAD_v11_functional_ge2"
+
+input_path_is_autocorrelated: "config/IS_AUTOCORRELATED"
+input_path_is_multicollinear: "config/IS_MULTICOLLINEAR"
+input_path_models: "config/MODELS"
+
+selected_models:
+  - "LinearRegression"
+  - "XGBRegressor"
+  - "KNeighborsRegressor"
+  - "SVR"
+
+input_path_blockings: "config/BLOCKINGS"
+
+selected_blockings:
+  - "noblocking"
+
+training_modes:
+  - "genome_wide"
+
+test_sizes:
+  - 0.3
+
+outer_cvs:
+  - 5
+
+inner_cvs:
+  - 3
+
+optimizers:
+  - "BayesSearchCV"
+
+n_iters:
+  - 15
+
+n_jobs_MLs:
+  - 8
+
+model_n_jobs_MLs:
+  - 4
+
+# Custom regions have no fixed size: used only for the x-axis of the SHAP plots (row index x bin size),
+# which is therefore not a genomic position for this dataset.
+bin_size_bp:
+  - 20000
+
+fdr_thresholds:
+  - 0.1
+
+target_cols:
+  - "delta"
+
+# clusterID is text (must be excluded); the other targets of the matrix are not predictors of delta.
+cols_to_exclude:
+  - "clusterID"
+  - "ampl.frequency"
+  - "del.frequency"
+  - "mut_n_events"
+  - "mut_n_samples"
+  - "mut_n_sites"
+  - "mut_n_syn"
+  - "mut_n_mis"
+  - "mut_n_trunc"
+  - "mut_n_other_coding"

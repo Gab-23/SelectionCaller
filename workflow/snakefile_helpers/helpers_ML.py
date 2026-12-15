@@ -61,7 +61,9 @@ def resolve_chroms(dataset_path):
         )
     binIDs = pd.read_csv(dataset_path, sep="\t", usecols=["binID"])["binID"]
     chroms = binIDs.str.split("_").str[0].unique().tolist()
-    return sorted(chroms, key=int)
+    # NOTE (15/12/2026): key=int crashed on datasets with chrX ("X" is not an integer).
+    # Numbered chromosomes are still sorted numerically; non-numeric ones (X) go last.
+    return sorted(chroms, key=lambda chrom: (not chrom.isdigit(), int(chrom) if chrom.isdigit() else chrom))
 
 
 def resolve_selection(selected, available, kind):
