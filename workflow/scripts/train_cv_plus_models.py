@@ -80,6 +80,8 @@ TARGET_COL = args.target_col
 FDR_THRESHOLD = args.fdr_threshold
 OUTER_CV = args.outer_cv
 MODEL_N_JOBS = args.model_n_jobs
+# NOTE (16/12/2026): same seed as train_models.py, used for the shuffled "noblocking" folds (GENERATE_KFOLD_IDXS)
+SEED = 48047510
 
 num_rows_dataset = DATASET.shape[0]
 
@@ -100,7 +102,7 @@ X, y, binIDs = SPLIT_DATASET(
 if BEST_BLOCKING == CHROMOSOME_BLOCKING:
     outer_idxs = CHROMOSOME_KFOLD_IDXS(binIDs, OUTER_CV)
 else:
-    outer_idxs = GENERATE_KFOLD_IDXS(BEST_BLOCKING, OUTER_CV, X, binIDs, CHECK_CHR_SORTING)
+    outer_idxs = GENERATE_KFOLD_IDXS(BEST_BLOCKING, OUTER_CV, X, binIDs, CHECK_CHR_SORTING, SEED = SEED)
 
 os.makedirs(args.output_dir_models, exist_ok=True)
 

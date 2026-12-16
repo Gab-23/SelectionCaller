@@ -142,7 +142,8 @@ for MODEL in MODELS:
         if BLOCKING == CHROMOSOME_BLOCKING:
             outer_idxs = CHROMOSOME_KFOLD_IDXS(binIDs_train, OUTER_CV)
         else:
-            outer_idxs = GENERATE_KFOLD_IDXS(BLOCKING, OUTER_CV, X_train, binIDs_train, CHECK_CHR_SORTING)
+            # NOTE (16/12/2026): SEED passed for the shuffled "noblocking" folds (see GENERATE_KFOLD_IDXS)
+            outer_idxs = GENERATE_KFOLD_IDXS(BLOCKING, OUTER_CV, X_train, binIDs_train, CHECK_CHR_SORTING, SEED = SEED)
 
         for outer_fold, outer_idxs_tuple in outer_idxs.items():
 

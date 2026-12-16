@@ -9,11 +9,9 @@ input_path_is_autocorrelated: "config/IS_AUTOCORRELATED"
 input_path_is_multicollinear: "config/IS_MULTICOLLINEAR"
 input_path_models: "config/MODELS"
 
+# NOTE (16/12/2026): LinearRegression only, for the residual analysis (SVR would not fit in 48 h).
 selected_models:
   - "LinearRegression"
-  - "XGBRegressor"
-  - "KNeighborsRegressor"
-  - "SVR"
 
 input_path_blockings: "config/BLOCKINGS"
 
