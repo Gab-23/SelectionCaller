@@ -176,7 +176,7 @@ Usage (cluster, pilot env, project root):
 import os
 for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):   # one thread per worker (pooled fits)
     os.environ[v] = "1"
-import argparse, sys, time
+import argparse, re, sys, time   # NOTE (16/12/2026): re for the dataset bin-size check
 from multiprocessing import Pool
 import numpy as np, pandas as pd
 from scipy.cluster.hierarchy import linkage, fcluster
@@ -194,6 +194,12 @@ p = argparse.ArgumentParser()
 p.add_argument("--cohort", required=True, choices=["BRCA", "LUAD"])
 p.add_argument("--root", default=".", help="project root (toy tests use another folder)")
 p.add_argument("--bin_size", type=int, default=100_000)
+# NOTE (16/12/2026): DATASETS below holds only the 100 kb matrices, while --bin_size drives the segment-to-bin
+# arithmetic. Running --bin_size 20000 therefore read the 100 kb matrix silently and produced a meaningless fit
+# (0 core groups, held-out deviance ~0.002). --dataset makes the matrix explicit, and the check after it refuses a
+# matrix whose own bin size does not match --bin_size.
+p.add_argument("--dataset", default=None,
+               help="feature matrix to use; default = the cohort's entry in DATASETS (100 kb)")
 p.add_argument("--min_probes", type=float, default=50)
 p.add_argument("--min_abs_seg_mean", type=float, default=0.2)
 p.add_argument("--min_exonic_bp", type=float, default=500)
@@ -279,7 +285,17 @@ def log(msg):
 log(f"settings: {vars(a)}")
 
 # ======================================== features (same rules as pilot_pooled_background.py) =======================
-D = pd.read_csv(f"{R0}/{DATASETS[a.cohort]}", sep="\t")
+# NOTE (16/12/2026): the matrix is --dataset when given, otherwise the cohort's 100 kb default. Its own bin size is
+# read from the name (hg38_binned_<bp>_...) and must match --bin_size: mixing them gives a silently wrong fit.
+dataset_path = a.dataset if a.dataset else DATASETS[a.cohort]
+dataset_bp = re.search(r"hg38_binned_(\d+)_", os.path.basename(dataset_path))
+if not dataset_bp:
+    sys.exit(f"ERROR: cannot read the bin size from the dataset name '{os.path.basename(dataset_path)}'; "
+             f"it must contain 'hg38_binned_<bp>_'.")
+if int(dataset_bp.group(1)) != a.bin_size:
+    sys.exit(f"ERROR: --bin_size {a.bin_size} but the dataset is binned at {dataset_bp.group(1)} bp "
+             f"({os.path.basename(dataset_path)}). Pass --dataset with the matrix of the right resolution.")
+D = pd.read_csv(f"{R0}/{dataset_path}", sep="\t")
 W = pd.read_csv(f"{R0}/analyses/v4/{a.cohort}/{a.bin_size}bp/context_weighted_sites_pooled/bin_weighted_sites.tsv",
                 sep="\t", dtype={"binID": str})
 if "wsites_syn" not in W.columns:
