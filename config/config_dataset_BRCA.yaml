@@ -199,8 +199,10 @@ SVs:
 min_length_atacseqs:
   - 1
 
+# NOTE (21/12/2026): 1 -> 0.05 (Gab). Genrich -q is an FDR threshold; -q 1 emitted every candidate region.
+# It is a wildcard in the peak output paths, so the stricter run writes new files and clobbers nothing.
 q_val_thr_atacseqs:
-  - 1
+  - 0.05
 
 num_cores_Rs:
   - 10

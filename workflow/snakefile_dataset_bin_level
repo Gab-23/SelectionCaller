@@ -191,11 +191,14 @@ def get_CNVkit_scaling_factors_atacseq_normal(wildcards):
 def get_CNVkit_scaling_factors_atacseq(wildcards):
     return get_CNVkit_scaling_factors_atacseq_tumor(wildcards) + get_CNVkit_scaling_factors_atacseq_normal(wildcards)
 
-#def get_final_bam_name_sorted_outputs_atacseq(wildcards):
-#    return expand(rules.name_sort_final_bam_atacseq.output, SRA_id=SRA_ids_atacseq, **wildcards)
+# NOTE (21/12/2026): re-enabled for the peak-level ATAC layer (Gab). Only the comment markers were removed;
+# the collectors are unchanged. get_peak_processing_outputs_atacseq stays disabled: process_peaks_atacseq.smk
+# is still an empty placeholder (output: "") and would break the DAG.
+def get_final_bam_name_sorted_outputs_atacseq(wildcards):
+    return expand(rules.name_sort_final_bam_atacseq.output, SRA_id=SRA_ids_atacseq, **wildcards)
 
-#def get_peak_calling_outputs_atacseq(wildcards):
-#    return expand(rules.call_peaks_bysample_atacseq.output, SRA_id=SRA_ids_atacseq, **wildcards)
+def get_peak_calling_outputs_atacseq(wildcards):
+    return expand(rules.call_peaks_bysample_atacseq.output, SRA_id=SRA_ids_atacseq, **wildcards)
 
 #def get_peak_processing_outputs_atacseq(wildcards):
 #    return expand(rules.process_peaks_atacseq.output, SRA_id=SRA_ids_atacseq, **wildcards)
@@ -833,8 +836,9 @@ include: "rules/atacseq/get_CNVkit_scaling_factors_atacseq.smk"
 include: "rules/atacseq/get_counts_atacseq.smk"
 include: "rules/atacseq/get_DARs.smk"
 include: "rules/atacseq/process_DARs.smk"
-# include: "rules/atacseq/name_sort_final_bam_atacseq.smk"
-# include: "rules/atacseq/call_peaks_bysample_atacseq.smk"
+# NOTE (21/12/2026): re-enabled for the peak-level ATAC layer (Gab). process_peaks stays out (empty placeholder).
+include: "rules/atacseq/name_sort_final_bam_atacseq.smk"
+include: "rules/atacseq/call_peaks_bysample_atacseq.smk"
 # include: "rules/atacseq/process_peaks_atacseq.smk"
 
 ####
