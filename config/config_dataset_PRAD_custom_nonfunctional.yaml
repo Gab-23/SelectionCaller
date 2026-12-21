@@ -223,6 +223,14 @@ min_length_atacseqs:
 q_val_thr_atacseqs:
   - 1
 
+# NOTE (21/12/2026): Genrich's documented remedy when every q-value is 1. Its q-value is BH over the
+# genome length as m, so with these libraries (best -log10(p) ~ 6.7 < ~9.5) no q can ever pass and 27 of 31
+# samples called 0 peaks. The per-sample rule now uses -p; the conditionwise rule still uses -q (Fisher
+# across replicates reaches much deeper p-values). 0.01 is Genrich's own default, paired with -a 200.
+p_val_thr_atacseqs:
+  - 0.01
+
+
 num_cores_Rs:
   - 10
 

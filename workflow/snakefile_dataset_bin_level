@@ -343,6 +343,8 @@ SVs_list = config["SVs"]
 
 min_length_atacseqs = config["min_length_atacseqs"]
 q_val_thr_atacseqs = config["q_val_thr_atacseqs"]
+# NOTE (21/12/2026): separate threshold for the per-sample Genrich rule, which uses -p (see config).
+p_val_thr_atacseqs = config["p_val_thr_atacseqs"]
 
 num_cores_Rs = config["num_cores_Rs"]
 
@@ -550,6 +552,7 @@ SVs = _single(SVs_list, "SVs")
 
 min_length_atacseq = _single(min_length_atacseqs, "min_length_atacseqs")
 q_val_thr_atacseq = _single(q_val_thr_atacseqs, "q_val_thr_atacseqs")
+p_val_thr_atacseq = _single(p_val_thr_atacseqs, "p_val_thr_atacseqs")
 
 num_cores_R = _single(num_cores_Rs, "num_cores_Rs")
 
