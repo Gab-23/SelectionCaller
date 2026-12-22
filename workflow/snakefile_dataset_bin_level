@@ -341,6 +341,11 @@ minCounts_atacseqs = config["minCounts_atacseqs"]
 minCpm_atacseqs = config["minCpm_atacseqs"]
 SVs_list = config["SVs"]
 
+# NOTE (22/12/2026): which ATAC branch produced the coverage (bulk | single_cell). It is written into every
+# shared ATAC path and into the dataset name: those paths carry no cohort, so without it a single_cell run
+# would silently overwrite the bulk counts of the same cohort.
+atacseq_modes = config["atacseq_modes"]
+
 min_length_atacseqs = config["min_length_atacseqs"]
 q_val_thr_atacseqs = config["q_val_thr_atacseqs"]
 # NOTE (21/12/2026): separate threshold for the per-sample Genrich rule, which uses -p (see config).
@@ -549,6 +554,12 @@ minSamples_atacseq = _single(minSamples_atacseqs, "minSamples_atacseqs")
 minCounts_atacseq = _single(minCounts_atacseqs, "minCounts_atacseqs")
 minCpm_atacseq = _single(minCpm_atacseqs, "minCpm_atacseqs")
 SVs = _single(SVs_list, "SVs")
+atacseq_mode = _single(atacseq_modes, "atacseq_modes")
+if atacseq_mode not in ("bulk", "single_cell"):
+    raise ValueError(
+        f"atacseq_modes must be 'bulk' or 'single_cell', got '{atacseq_mode}' "
+        f"(config key atacseq_modes)."
+    )
 
 min_length_atacseq = _single(min_length_atacseqs, "min_length_atacseqs")
 q_val_thr_atacseq = _single(q_val_thr_atacseqs, "q_val_thr_atacseqs")
@@ -1122,21 +1133,21 @@ rule all:
             # NOTE (fix 20/10/2026): il target precedente (samples_per_study/..._{SVs}.pdf) non
             # corrisponde a nessun output di explore_cohort_atacseq; a 20 kb passava solo perche'
             # il file esisteva gia' da un run vecchio. Ora punta a un output reale della regola.
-            "results/plots/atacseq/exploratory/samples_barplot/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{oncotree_code_DepMap}_{gender_DepMap}_{tumor_type_GDC}_{gender_GDC}_{gender_COSMIC}_{COSMIC_parameters}.pdf",
+            "results/plots/atacseq/exploratory/samples_barplot/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{atacseq_mode}_{oncotree_code_DepMap}_{gender_DepMap}_{tumor_type_GDC}_{gender_GDC}_{gender_COSMIC}_{COSMIC_parameters}.pdf",
             # NOTE (2026-12-14): bin_module_* = standard binned backbone when window_mode is custom
             assembly_code=assembly_code, window_mode=bin_module_window_mode, window_size=bin_module_window_sizes, step=bin_module_steps,
             mapq_thr=mapq_thr, minSamples_atacseq=minSamples_atacseq, minCounts_atacseq=minCounts_atacseq,
-            minCpm_atacseq=minCpm_atacseq, SVs=SVs,
+            minCpm_atacseq=minCpm_atacseq, SVs=SVs, atacseq_mode=atacseq_mode,
             oncotree_code_DepMap=oncotree_code_DepMap, gender_DepMap=gender_DepMap,
             tumor_type_GDC=tumor_type_GDC, gender_GDC=gender_GDC,
             gender_COSMIC=gender_COSMIC, COSMIC_parameters=COSMIC_parameters
         ) if not ATAC_EXCLUDED else []),
         (expand(
-            "data/atacseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}",
+            "data/atacseq/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{atacseq_mode}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}",
             # NOTE (2026-12-14): bin_module_* = standard binned backbone when window_mode is custom
             assembly_code=assembly_code, window_mode=bin_module_window_mode, window_size=bin_module_window_sizes, step=bin_module_steps,
             mapq_thr=mapq_thr, minSamples_atacseq=minSamples_atacseq, minCounts_atacseq=minCounts_atacseq,
-            minCpm_atacseq=minCpm_atacseq, SVs=SVs, tumor_type_GDC=tumor_type_GDC, gender_GDC=gender_GDC,
+            minCpm_atacseq=minCpm_atacseq, SVs=SVs, atacseq_mode=atacseq_mode, tumor_type_GDC=tumor_type_GDC, gender_GDC=gender_GDC,
             min_Num_Probes=min_Num_Probes, min_abs_Segment_Mean=min_abs_Segment_Means
         ) if not ATAC_EXCLUDED else []),
 
@@ -1144,11 +1155,11 @@ rule all:
         #      active since both ATAC-seq DARs and RepliSeq are ready; smooth_dataset not
         #      implemented, see comments above) ----
         expand(
-            "data/feature_matrix/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{cov_thr}_{smoothing_size}_{repliseq_cell_line}_{hic_cell_line}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}_{gender_COSMIC}_{COSMIC_parameters}_{oncotree_code_DepMap}_{gender_DepMap}_{essentiality_cutoff}_{num_assays_cutoff}_v{gencode_version}_{tissue_type_Roadmap}_{sample_type}_{liftover_str}_{file_format}_{tumor_type_IntOGen}_{haplo_thr}_{GTEx_cohort}_{GTEx_release}",
+            "data/feature_matrix/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{cov_thr}_{smoothing_size}_{repliseq_cell_line}_{hic_cell_line}_{minSamples_atacseq}_{minCounts_atacseq}_{minCpm_atacseq}_{SVs}_{atacseq_mode}_{tumor_type_GDC}_{gender_GDC}_{min_Num_Probes}_{min_abs_Segment_Mean}_{gender_COSMIC}_{COSMIC_parameters}_{oncotree_code_DepMap}_{gender_DepMap}_{essentiality_cutoff}_{num_assays_cutoff}_v{gencode_version}_{tissue_type_Roadmap}_{sample_type}_{liftover_str}_{file_format}_{tumor_type_IntOGen}_{haplo_thr}_{GTEx_cohort}_{GTEx_release}",
             assembly_code=assembly_code, window_mode=window_mode, window_size=window_sizes, step=steps,
             mapq_thr=mapq_thr, cov_thr=cov_thr, smoothing_size=smoothing_size, repliseq_cell_line=repliseq_cell_line, hic_cell_line=hic_cell_line,
             minSamples_atacseq=minSamples_atacseq, minCounts_atacseq=minCounts_atacseq,
-            minCpm_atacseq=minCpm_atacseq, SVs=SVs, tumor_type_GDC=tumor_type_GDC, gender_GDC=gender_GDC,
+            minCpm_atacseq=minCpm_atacseq, SVs=SVs, atacseq_mode=atacseq_mode, tumor_type_GDC=tumor_type_GDC, gender_GDC=gender_GDC,
             min_Num_Probes=min_Num_Probes, min_abs_Segment_Mean=min_abs_Segment_Means,
             gender_COSMIC=gender_COSMIC, COSMIC_parameters=COSMIC_parameters,
             oncotree_code_DepMap=oncotree_code_DepMap, gender_DepMap=gender_DepMap,

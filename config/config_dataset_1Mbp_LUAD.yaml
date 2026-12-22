@@ -196,6 +196,13 @@ minCpm_atacseqs:
 SVs:
   - 6
 
+# NOTE (22/12/2026): which ATAC branch produced the per-sample coverage. "bulk" is the chain in
+# rules/atacseq (fastq -> BAM -> coverage); "single_cell" will be the pseudobulk chain (tumour cells vs
+# benign cells of the same sample). The value is written into every shared ATAC path and into the dataset
+# name, because those paths carry no cohort: without it a single_cell run would overwrite the bulk counts.
+atacseq_modes:
+  - bulk
+
 min_length_atacseqs:
   - 1
 

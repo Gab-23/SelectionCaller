@@ -344,7 +344,7 @@ rule all_coverage_atacseq:
     input:
         get_coverage_outputs_atacseq
     output:
-        all_done="resources/atacseq/checks/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_coverage"
+        all_done="resources/atacseq/checks/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{atacseq_mode}_coverage"
     shell:
         """
         echo {input} >> {output}
@@ -354,7 +354,7 @@ rule all_CNVkit_outputs_atacseq:
     input:
         get_CNVkit_outputs_atacseq
     output:
-        all_done="resources/atacseq/checks/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_CNVkit"
+        all_done="resources/atacseq/checks/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{atacseq_mode}_CNVkit"
     shell:
         """
 	echo {input} >> {output}
@@ -363,7 +363,7 @@ rule all_process_CNVkit_outputs_atacseq:
     input:
         process_CNVkit_outputs_atacseq
     output:
-        all_done="resources/atacseq/checks/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_processed_CNVkit"
+        all_done="resources/atacseq/checks/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{atacseq_mode}_processed_CNVkit"
     shell:
         """
         echo {input} >> {output}
@@ -373,7 +373,7 @@ rule all_CNVkit_scaling_factors_atacseq:
     input:
         get_CNVkit_scaling_factors_atacseq
     output:
-        all_done="resources/atacseq/checks/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_scaling_factors"
+        all_done="resources/atacseq/checks/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{atacseq_mode}_scaling_factors"
     shell:
         """
         echo {input} >> {output}
