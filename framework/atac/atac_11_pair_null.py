@@ -250,18 +250,25 @@ def main():
     # ---- genes inherit the bin of their midpoint, exactly as atac_09 and the CNA focal test
     gpath = f"{A}/core_group_freq_focal_short_test/seed_1/step2_genes.tsv.gz"
     if os.path.exists(gpath):
-        G = pd.read_csv(gpath, sep="\t")
-        if "binID" not in G.columns and {"chr", "idx"} <= set(G.columns):
-            G["binID"] = G["chr"].astype(str) + "_" + G["idx"].astype(str)
-        keep = [c for c in ("gene", "ensg", "binID", "chr", "idx", "intogen", "cgc_A", "cgc_D") if c in G.columns]
-        GG = G[keep].merge(B, on="binID", how="left")
+        # NOTE (23/12/2026): step2_genes.tsv.gz carries chr/start/end and NO binID - the first run
+        # crashed here on KeyError: 'binID'. Map genes exactly as atac_09 does (the gene inherits the
+        # bin of its MIDPOINT, merged on chr+idx), so the two gene tables stay row-for-row comparable.
+        G = pd.read_csv(gpath, sep="\t", dtype={"chr": str})[
+            ["chr", "start", "end", "ensg", "gene", "cgc_A", "cgc_D", "intogen"]]
+        G["idx"] = (G["start"] + G["end"]) // 2 // a.window + 1
+        n_all = len(G)
+        Bk = B.copy()
+        Bk["chr"] = Bk["binID"].str.split("_").str[0]
+        Bk["idx"] = Bk["binID"].str.split("_").str[1].astype(int)
+        GG = G.merge(Bk, on=["chr", "idx"], how="inner")
+        log(f"genes: {n_all:,} protein-coding; {len(GG):,} with a tested midpoint bin")
         for layer in LAYERS:                       # BH over GENES, per layer x direction, as atac_09
             for d in ("excess", "deficit"):
                 GG[f"q_{d}_{layer}"] = bh(GG[f"p_{d}_{layer}"].to_numpy(float))
         GG.to_csv(f"{OUT}/atac_null_genes.tsv.gz", sep="\t", index=False)
         for layer in LAYERS:
-            log(f"{layer}: genes called at q_excess < {a.fdr}: "
-                f"{int((GG[f'q_excess_{layer}'] < a.fdr).sum()):,} of {GG['gene'].notna().sum():,}")
+            n = int((GG[f"q_excess_{layer}"] < a.fdr).sum())
+            log(f"{layer}: genes with q_excess < {a.fdr}: {n:,} of {len(GG):,}")
     else:
         log(f"WARNING: {gpath} not found; gene-level table not written")
 
