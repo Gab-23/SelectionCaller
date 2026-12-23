@@ -1,6 +1,14 @@
 rule process_CNVkit_output_atacseq:
+    # NOTE (22/12/2026): the mode now sits ABOVE the sample directory, because
+    # get_counts_atacseq.R globs the coverage/cnvkit folders recursively and takes the sample name
+    # from basename(dirname(file)): without this level a single_cell run would silently merge the
+    # bulk samples into its own count matrix. This rule is BAM-driven, so it is bulk-only and the
+    # wildcard is constrained accordingly - a single_cell request fails loudly instead of
+    # resolving to bulk files.
+    wildcard_constraints:
+        atacseq_mode="bulk"
     output:
-        "resources/atacseq/files/cnvkit/{SRA_id}/{SRA_id}_{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}.processed"
+        "resources/atacseq/files/cnvkit/{atacseq_mode}/{SRA_id}/{SRA_id}_{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}.processed"
     input:
         # NOTE (fix): added window_mode/window_size/step wildcards - CNVkit's --targets is the
         # backbone for a specific binning, so different binnings genuinely produce different
@@ -20,9 +28,9 @@ rule process_CNVkit_output_atacseq:
         # has completed - and therefore that this file physically exists - before this rule runs.
         # NOTE (fix 26/10/2026): the .cns is now read from the per-resolution directory written by run_CNVkit_atacseq /
         # run_CNVkit_atacseq_normal (before, all resolutions shared one directory and overwrote each other's files).
-        cns="resources/atacseq/files/cnvkit/{SRA_id}/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}/{SRA_id}_{assembly_code}_{mapq_thr}.fixed.cns"
+        cns="resources/atacseq/files/cnvkit/{atacseq_mode}/{SRA_id}/{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}/{SRA_id}_{assembly_code}_{mapq_thr}.fixed.cns"
     log:
-        "logs/process_CNVkit_output/{SRA_id}_{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}.log"
+        "logs/process_CNVkit_output/{SRA_id}_{assembly_code}_{window_mode}_{window_size}_{step}_{mapq_thr}_{atacseq_mode}.log"
     shell:
         """
         cat {params.cns} | \

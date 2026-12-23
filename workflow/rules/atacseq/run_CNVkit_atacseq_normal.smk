@@ -12,7 +12,7 @@ rule run_CNVkit_atacseq_normal:
     params:
         num_cores_atacseq=num_cores_atacseq,
         # NOTE (fix 26/10/2026): one output directory PER RESOLUTION (see run_CNVkit_atacseq.smk).
-        path_dir=lambda wildcards: (f"resources/atacseq/files/cnvkit/{wildcards.SRA_normal_id}/"
+        path_dir=lambda wildcards: (f"resources/atacseq/files/cnvkit/bulk/{wildcards.SRA_normal_id}/"
                                     f"{wildcards.assembly_code}_{wildcards.window_mode}_{wildcards.window_size}_{wildcards.step}_{wildcards.mapq_thr}"),
         loo_paths=lambda wildcards, input: " ".join(input.loo_bams)
     conda:

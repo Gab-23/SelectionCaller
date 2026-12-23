@@ -1,0 +1,22 @@
+cell_type	group	harmonised_label
+Lum mature	epithelial	mature_luminal
+Luminal mature	epithelial	mature_luminal
+Lum progenitor	epithelial	luminal_progenitor
+Luminal progenitor	epithelial	luminal_progenitor
+Basal progenitor	epithelial	basal_progenitor
+Tumor	tumor	tumor
+B	excluded	b_cell
+B-cells	excluded	b_cell
+T_NK	excluded	t_nk
+T-cells	excluded	t_nk
+Macrophage	excluded	macrophage
+Macrophages	excluded	macrophage
+DC	excluded	dendritic
+Mast	excluded	mast
+Plasma	excluded	plasma
+Endothelial	excluded	endothelial
+Pericytes	excluded	pericyte
+mCAF	excluded	fibroblast
+vCAF	excluded	fibroblast
+Fibroblasts	excluded	fibroblast
+Low quality	excluded	low_quality

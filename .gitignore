@@ -44,3 +44,6 @@ residual_vs_raw_drivers.py
 test_gene_level_tails.py
 CLAUDE.md
 MUTATIONS_OPEN_ISSUES.md
+
+# analysis / burner scripts, moved out of the repo root (22/12/2026): local only
+analysis_scripts/

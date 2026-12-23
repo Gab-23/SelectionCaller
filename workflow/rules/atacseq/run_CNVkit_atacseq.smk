@@ -26,7 +26,7 @@ rule run_CNVkit_atacseq:
         # files (*.targetcoverage.cnn, reference, *.cns) into the same per-sample directory with names that do not
         # contain the resolution, so two resolutions running in parallel overwrote each other's files (confirmed:
         # "bins do not match" with coverage files of 141858 vs 28398 rows in the same directory).
-        path_dir=lambda wildcards: (f"resources/atacseq/files/cnvkit/{wildcards.SRA_tumor_id}/"
+        path_dir=lambda wildcards: (f"resources/atacseq/files/cnvkit/bulk/{wildcards.SRA_tumor_id}/"
                                     f"{wildcards.assembly_code}_{wildcards.window_mode}_{wildcards.window_size}_{wildcards.step}_{wildcards.mapq_thr}"),
         normal_paths_atacseq=lambda wildcards, input: " ".join(input.normal_bams)
     conda:

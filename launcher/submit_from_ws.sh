@@ -36,7 +36,7 @@
 #
 # Examples
 #   launcher/submit_from_ws.sh snakemake workflow/snakefile_dataset_bin_level config/config_dataset_LUAD.yaml 20 combine_dataset
-#   launcher/submit_from_ws.sh pilot "python pilot_omics_background.py --help" --job-name pilot_LUAD --sbatch "--cpus-per-task=8 --mem=64G"
+#   launcher/submit_from_ws.sh pilot "python analysis_scripts/pilot/pilot_omics_background.py --help" --job-name pilot_LUAD --sbatch "--cpus-per-task=8 --mem=64G"
 #
 # Outputs  the job IDs and the path of the job logs on the cluster (fetch them with launcher/fetch_from_cluster.sh).
 #
